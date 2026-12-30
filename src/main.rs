@@ -10,7 +10,17 @@ mod theme;
 mod treemap;
 mod window_fx;
 
-use egui::ViewportBuilder;
+use egui::{IconData, ViewportBuilder};
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/kivo_icon_32.rgba");
+
+fn load_app_icon() -> IconData {
+    IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 32,
+        height: 32,
+    }
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -19,7 +29,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1160.0, 720.0])
             .with_min_inner_size([780.0, 480.0])
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(load_app_icon()),
         ..Default::default()
     };
 
