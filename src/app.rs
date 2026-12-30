@@ -435,21 +435,91 @@ impl KivoApp {
             return;
         }
 
-        if matches!(self.active_view, ActiveView::Explorer | ActiveView::Treemap) {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
-                self.apply_action(ctx, PendingAction::NavigateUp);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C)) {
+            let target_path = match &self.scan_state {
+                ScanState::Finished(session) => {
+                    session.selected_node.map(|id| session.tree.full_path(id))
+                }
+                _ => None,
+            };
+            if let Some(path) = target_path {
+                self.apply_action(ctx, PendingAction::CopyPath(path));
+            }
+            return;
+        }
+
+        if matches!(
+            self.active_view,
+            ActiveView::Explorer | ActiveView::LargestFiles | ActiveView::Search
+        ) {
+            let step = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                1isize
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                -1isize
+            } else {
+                0isize
+            };
+
+            if step != 0 {
+                if let ScanState::Finished(session) = &mut self.scan_state {
+                    let list = match self.active_view {
+                        ActiveView::Explorer => &session.cached_children,
+                        ActiveView::LargestFiles => &session.largest_files,
+                        ActiveView::Search => {
+                            session.ensure_search_cache(&self.search_query);
+                            &session.cached_search_results
+                        }
+                        ActiveView::Treemap => &session.cached_children,
+                    };
+                    if !list.is_empty() {
+                        let next_idx = match session
+                            .selected_node
+                            .and_then(|sel| list.iter().position(|&id| id == sel))
+                        {
+                            Some(cur) => {
+                                (cur as isize + step).clamp(0, list.len() as isize - 1) as usize
+                            }
+                            None => {
+                                if step > 0 {
+                                    0
+                                } else {
+                                    list.len() - 1
+                                }
+                            }
+                        };
+                        session.selected_node = Some(list[next_idx]);
+                    }
+                }
                 return;
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                let selected_dir = match &self.scan_state {
-                    ScanState::Finished(session) => session
-                        .selected_node
-                        .filter(|&id| session.tree.node(id).is_some_and(|n| n.is_dir)),
-                    _ => None,
-                };
-                if let Some(dir_id) = selected_dir {
-                    self.apply_action(ctx, PendingAction::NavigateDir(dir_id));
-                }
+        }
+
+        if matches!(self.active_view, ActiveView::Explorer | ActiveView::Treemap)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
+        {
+            self.apply_action(ctx, PendingAction::NavigateUp);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            let enter_action = match &self.scan_state {
+                ScanState::Finished(session) => session.selected_node.and_then(|id| {
+                    let node = session.tree.node(id)?;
+                    if node.is_dir {
+                        Some(PendingAction::NavigateDir(id))
+                    } else if matches!(
+                        self.active_view,
+                        ActiveView::LargestFiles | ActiveView::Search
+                    ) {
+                        Some(PendingAction::ShowInExplorer(id))
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(act) = enter_action {
+                self.apply_action(ctx, act);
             }
         }
     }
@@ -1704,85 +1774,85 @@ fn render_this_pc_view(
 
 fn render_scanning_view(ui: &mut Ui, active: &ActiveScan, elapsed: Duration) -> bool {
     let mut cancel_clicked = false;
-    ui.add_space(16.0);
-    Frame::new()
-        .fill(theme::BG_RECESSED)
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .inner_margin(Margin::symmetric(16, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(560.0));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if active.cancelling {
-                        "Cancelling scan…"
-                    } else {
-                        "Scanning"
-                    })
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new(truncate_middle(&active.root_path.to_string_lossy(), 48))
-                        .font(FontId::monospace(12.0))
-                        .color(theme::ACCENT_TEXT),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_duration(elapsed))
-                            .font(FontId::monospace(11.5))
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
-            ui.add_space(10.0);
-            let (bar_rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(bar_rect, theme::BAR_CORNER_RADIUS, theme::BAR_TRACK);
-            let t = (elapsed.as_secs_f32() * 0.7).fract();
-            let seg_w = bar_rect.width() * 0.28;
-            let start_x = bar_rect.left() + (bar_rect.width() + seg_w) * t - seg_w;
-            let sl = start_x.max(bar_rect.left());
-            let sr = (start_x + seg_w).min(bar_rect.right());
-            if sr > sl {
-                p.rect_filled(
-                    Rect::from_min_max(pos2(sl, bar_rect.top()), pos2(sr, bar_rect.bottom())),
-                    theme::BAR_CORNER_RADIUS,
-                    theme::ACCENT,
-                );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if active.cancelling {
+                "CANCELLING"
+            } else {
+                "SCANNING"
+            })
+            .size(10.5)
+            .strong()
+            .color(theme::TEXT_DISABLED),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(truncate_middle(&active.root_path.to_string_lossy(), 48))
+                .font(FontId::monospace(12.0))
+                .color(theme::ACCENT_TEXT),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let btn = ui.add_enabled(
+                !active.cancelling,
+                egui::Button::new(RichText::new("Cancel").size(11.5))
+                    .fill(theme::BG_RECESSED)
+                    .stroke(theme::recessed_stroke())
+                    .corner_radius(theme::CONTROL_CORNER_RADIUS)
+                    .min_size(vec2(58.0, 22.0)),
+            );
+            if btn.clicked() {
+                cancel_clicked = true;
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} files  ·  {} dirs  ·  {}  ·  {} errors",
-                        format_count(active.files),
-                        format_count(active.dirs),
-                        format_bytes(active.bytes),
-                        format_count(active.errors)
-                    ))
-                    .font(FontId::monospace(11.5))
-                    .color(theme::TEXT_SECONDARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let btn = ui.add_enabled(
-                        !active.cancelling,
-                        egui::Button::new(RichText::new("Cancel").size(12.0))
-                            .corner_radius(theme::CONTROL_CORNER_RADIUS),
-                    );
-                    if btn.clicked() {
-                        cancel_clicked = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
             ui.label(
-                RichText::new(truncate_middle(&active.current_path, 72))
-                    .font(FontId::monospace(11.0))
-                    .color(theme::TEXT_DISABLED),
+                RichText::new(format!(
+                    "{} files · {} dirs · {} · {}",
+                    format_count(active.files),
+                    format_count(active.dirs),
+                    format_bytes(active.bytes),
+                    format_duration(elapsed),
+                ))
+                .font(FontId::monospace(11.5))
+                .color(theme::TEXT_SECONDARY),
             );
         });
+    });
+
+    ui.add_space(6.0);
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(bar_rect, theme::BAR_CORNER_RADIUS, theme::BAR_TRACK);
+    let t = (elapsed.as_secs_f32() * 0.72).fract();
+    let seg_w = bar_rect.width() * 0.24;
+    let start_x = bar_rect.left() + (bar_rect.width() + seg_w) * t - seg_w;
+    let sl = start_x.max(bar_rect.left());
+    let sr = (start_x + seg_w).min(bar_rect.right());
+    if sr > sl {
+        p.rect_filled(
+            Rect::from_min_max(pos2(sl, bar_rect.top()), pos2(sr, bar_rect.bottom())),
+            theme::BAR_CORNER_RADIUS,
+            theme::ACCENT,
+        );
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(truncate_middle(&active.current_path, 92))
+                .font(FontId::monospace(11.0))
+                .color(theme::TEXT_DISABLED),
+        );
+        if active.errors > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} errors", format_count(active.errors)))
+                        .font(FontId::monospace(11.0))
+                        .color(theme::TEXT_DISABLED),
+                );
+            });
+        }
+    });
     cancel_clicked
 }
 
@@ -1790,6 +1860,50 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
     let mut action = None;
     let tree = &session.tree;
     let parent_total = tree.node(session.current_dir).map_or(0, |n| n.total_size);
+    let root_node = tree.root();
+
+    // Subtle inline summary line (no bulky banner box)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{}  ·  {} files  ·  {} dirs  ·  {}",
+                format_bytes(root_node.map_or(0, |r| r.total_size)),
+                format_count(root_node.map_or(0, |r| r.file_count)),
+                format_count(root_node.map_or(0, |r| r.dir_count)),
+                format_duration(tree.elapsed),
+            ))
+            .font(FontId::monospace(11.0))
+            .color(theme::TEXT_DISABLED),
+        );
+        if tree.access_denied > 0 {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(theme::BG_RECESSED)
+                .stroke(theme::hairline_stroke())
+                .corner_radius(theme::CONTROL_CORNER_RADIUS)
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} denied", format_count(tree.access_denied)))
+                            .font(FontId::monospace(10.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let count = session.cached_children.len();
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    format_count(count as u64),
+                    if count == 1 { "item" } else { "items" }
+                ))
+                .font(FontId::monospace(11.0))
+                .color(theme::TEXT_DISABLED),
+            );
+        });
+    });
+    ui.add_space(4.0);
 
     let header_size = vec2(ui.available_width(), 26.0);
     let (hrect, _) = ui.allocate_exact_size(header_size, Sense::hover());
@@ -1799,12 +1913,16 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
     }
 
     if session.cached_children.is_empty() {
-        ui.add_space(20.0);
-        ui.label(
-            RichText::new("This folder is empty.")
-                .size(12.5)
-                .color(theme::TEXT_DISABLED),
-        );
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::draw_folder(ui.painter(), ir.center(), 13.0, theme::TEXT_DISABLED);
+            ui.label(
+                RichText::new("This folder is empty.")
+                    .size(12.5)
+                    .color(theme::TEXT_DISABLED),
+            );
+        });
         return action;
     }
 
@@ -1839,6 +1957,8 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
                         theme::BAR_CORNER_RADIUS,
                         theme::ACCENT,
                     );
+                } else if resp.is_pointer_button_down_on() {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_PRESSED);
                 } else if resp.hovered() {
                     p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
                 }
@@ -1872,8 +1992,8 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
                 draw_capacity_bar(
                     p,
                     Rect::from_min_max(
-                        pos2(rcols.bar_left, rrect.center().y - 1.0),
-                        pos2(rcols.bar_right, rrect.center().y + 1.0),
+                        pos2(rcols.bar_left, rrect.center().y - 1.5),
+                        pos2(rcols.bar_right, rrect.center().y + 1.5),
                     ),
                     share,
                 );
@@ -1894,23 +2014,16 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
 
                 if resp.double_clicked() && node.is_dir {
                     action = Some(PendingAction::NavigateDir(child_id));
-                } else if resp.clicked() {
+                } else if resp.clicked() || resp.secondary_clicked() {
                     action = Some(PendingAction::SelectNode(child_id));
                 }
 
+                let full_path = tree.full_path(child_id);
                 resp.context_menu(|ui| {
-                    let full_path = tree.full_path(child_id);
-                    if node.is_dir && ui.button("Open Folder").clicked() {
-                        action = Some(PendingAction::OpenFolder(full_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Reveal in Explorer").clicked() {
-                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Copy Path").clicked() {
-                        action = Some(PendingAction::CopyPath(full_path));
-                        ui.close();
+                    if let Some(menu_act) =
+                        render_arke_context_menu(ui, child_id, node.is_dir, &full_path, false)
+                    {
+                        action = Some(menu_act);
                     }
                 });
             }
@@ -2077,17 +2190,30 @@ fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<Pending
                     0.0
                 };
                 interaction.response.clone().on_hover_ui(|ui| {
-                    ui.label(RichText::new(&tile.label).strong().size(12.5));
                     ui.label(
-                        RichText::new(format!("{}  ·  {pct:.1}%", format_bytes(tile.size)))
-                            .font(FontId::monospace(11.5))
-                            .color(theme::ACCENT_TEXT),
+                        RichText::new(&tile.label)
+                            .strong()
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
                     );
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format_bytes(tile.size))
+                                .font(FontId::monospace(11.5))
+                                .color(theme::ACCENT_TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!("·  {pct:.1}%"))
+                                .font(FontId::monospace(11.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
                     if tile.is_dir {
                         ui.label(
                             RichText::new(format!("{} files", format_count(tile.file_count)))
                                 .font(FontId::monospace(11.0))
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::TEXT_DISABLED),
                         );
                     }
                 });
@@ -2099,21 +2225,10 @@ fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<Pending
                 let is_dir = node.is_dir;
                 let full_path = session.tree.full_path(ctx_id);
                 interaction.response.context_menu(|ui| {
-                    if is_dir && ui.button("Open Folder").clicked() {
-                        action = Some(PendingAction::OpenFolder(full_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Show in Explorer View").clicked() {
-                        action = Some(PendingAction::ShowInExplorer(ctx_id));
-                        ui.close();
-                    }
-                    if ui.button("Reveal in Explorer").clicked() {
-                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Copy Path").clicked() {
-                        action = Some(PendingAction::CopyPath(full_path));
-                        ui.close();
+                    if let Some(menu_act) =
+                        render_arke_context_menu(ui, ctx_id, is_dir, &full_path, true)
+                    {
+                        action = Some(menu_act);
                     }
                 });
             }
@@ -2206,25 +2321,42 @@ fn render_search_view(ui: &mut Ui, session: &ScanSession, query: &str) -> Option
                 .strong()
                 .color(theme::TEXT_DISABLED),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if trimmed.is_empty() {
-                "Type to search".to_owned()
-            } else if count >= SEARCH_RESULTS_LIMIT {
-                format!("Top {SEARCH_RESULTS_LIMIT} matches")
+        if !trimmed.is_empty() {
+            ui.add_space(6.0);
+            let badge_text = if count >= SEARCH_RESULTS_LIMIT {
+                format!("Top {SEARCH_RESULTS_LIMIT} for \"{trimmed}\"")
             } else {
-                format!("{count} {}", if count == 1 { "match" } else { "matches" })
+                format!(
+                    "{count} {} for \"{trimmed}\"",
+                    if count == 1 { "match" } else { "matches" }
+                )
             };
-            ui.label(RichText::new(label).size(11.0).color(theme::TEXT_DISABLED));
-        });
+            Frame::new()
+                .fill(theme::BG_RECESSED)
+                .stroke(theme::hairline_stroke())
+                .corner_radius(theme::CONTROL_CORNER_RADIUS)
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(badge_text)
+                            .font(FontId::monospace(10.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+        }
     });
     ui.add_space(4.0);
     if trimmed.is_empty() {
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new("Type a filename, folder name, or extension (e.g. .iso, .exe).")
-                .size(12.5)
-                .color(theme::TEXT_DISABLED),
-        );
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::draw_search(ui.painter(), ir.center(), 13.0, theme::TEXT_DISABLED);
+            ui.label(
+                RichText::new("Type a filename, folder name, or extension (e.g. .iso, .exe).")
+                    .size(12.5)
+                    .color(theme::TEXT_DISABLED),
+            );
+        });
         return None;
     }
     render_flat_results(
@@ -2247,24 +2379,35 @@ fn render_flat_results(
     let tree = &session.tree;
     let root_total = tree.root().map_or(0, |r| r.total_size);
 
-    let (hrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let (hrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let hp = ui.painter();
+    let size_right = hrect.right() - 10.0;
+    let share_right = size_right - 92.0;
+    let path_x = hrect.left() + (hrect.width() * 0.36).clamp(200.0, 340.0);
+
     hp.text(
         pos2(hrect.left() + 34.0, hrect.center().y),
         Align2::LEFT_CENTER,
-        "NAME / LOCATION",
+        "NAME",
         FontId::proportional(10.5),
         theme::TEXT_DISABLED,
     );
     hp.text(
-        pos2(hrect.right() - 108.0, hrect.center().y),
+        pos2(path_x, hrect.center().y),
+        Align2::LEFT_CENTER,
+        "LOCATION",
+        FontId::proportional(10.5),
+        theme::TEXT_DISABLED,
+    );
+    hp.text(
+        pos2(share_right, hrect.center().y),
         Align2::RIGHT_CENTER,
         "SHARE",
         FontId::proportional(10.5),
         theme::TEXT_DISABLED,
     );
     hp.text(
-        pos2(hrect.right() - 10.0, hrect.center().y),
+        pos2(size_right, hrect.center().y),
         Align2::RIGHT_CENTER,
         "SIZE",
         FontId::proportional(10.5),
@@ -2276,12 +2419,16 @@ fn render_flat_results(
     );
 
     if ids.is_empty() {
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new(empty_msg)
-                .size(12.5)
-                .color(theme::TEXT_DISABLED),
-        );
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::draw_file(ui.painter(), ir.center(), 13.0, theme::TEXT_DISABLED);
+            ui.label(
+                RichText::new(empty_msg)
+                    .size(12.5)
+                    .color(theme::TEXT_DISABLED),
+            );
+        });
         return None;
     }
 
@@ -2302,24 +2449,26 @@ fn render_flat_results(
                 };
                 let selected = session.selected_node == Some(id);
                 let (rrect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
                 let p = ui.painter();
 
                 if selected {
                     p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_SELECTED);
                     p.rect_filled(
                         Rect::from_min_max(
-                            pos2(rrect.left(), rrect.top() + 7.0),
-                            pos2(rrect.left() + 2.0, rrect.bottom() - 7.0),
+                            pos2(rrect.left(), rrect.top() + 6.0),
+                            pos2(rrect.left() + 2.0, rrect.bottom() - 6.0),
                         ),
                         theme::BAR_CORNER_RADIUS,
                         theme::ACCENT,
                     );
+                } else if resp.is_pointer_button_down_on() {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_PRESSED);
                 } else if resp.hovered() {
                     p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
                 }
 
-                let ic = pos2(rrect.left() + 16.0, rrect.top() + 15.0);
+                let ic = pos2(rrect.left() + 16.0, rrect.center().y);
                 if node.is_dir {
                     icons::draw_folder(p, ic, 12.5, theme::ACCENT_SOFT);
                 } else {
@@ -2327,38 +2476,38 @@ fn render_flat_results(
                 }
 
                 let size_right = rrect.right() - 10.0;
-                let share_right = size_right - 98.0;
+                let share_right = size_right - 92.0;
                 let bar_right = share_right - 46.0;
-                let bar_left = bar_right - 64.0;
+                let bar_left = bar_right - 56.0;
                 let name_x = rrect.left() + 34.0;
-                let max_chars = ((bar_left - name_x - 16.0) / 6.8).max(16.0) as usize;
+                let path_col_x = rrect.left() + (rrect.width() * 0.36).clamp(200.0, 340.0);
 
+                let name_chars = ((path_col_x - name_x - 14.0) / 6.8).max(12.0) as usize;
                 p.text(
-                    pos2(name_x, rrect.top() + 14.0),
+                    pos2(name_x, rrect.center().y),
                     Align2::LEFT_CENTER,
-                    truncate_end(&node.name, max_chars),
+                    truncate_end(&node.name, name_chars),
                     FontId::proportional(12.5),
                     theme::TEXT_PRIMARY,
                 );
+
                 let parent_path = node
                     .parent
                     .map(|pid| tree.full_path(pid).to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let path_chars = ((bar_left - path_col_x - 14.0) / 6.4).max(14.0) as usize;
                 p.text(
-                    pos2(name_x, rrect.top() + 29.0),
+                    pos2(path_col_x, rrect.center().y),
                     Align2::LEFT_CENTER,
-                    truncate_middle(
-                        &parent_path,
-                        ((bar_left - name_x - 16.0) / 6.2).max(20.0) as usize,
-                    ),
-                    FontId::monospace(10.5),
+                    truncate_middle(&parent_path, path_chars),
+                    FontId::monospace(11.0),
                     theme::TEXT_DISABLED,
                 );
                 draw_capacity_bar(
                     p,
                     Rect::from_min_max(
-                        pos2(bar_left, rrect.center().y - 1.0),
-                        pos2(bar_right, rrect.center().y + 1.0),
+                        pos2(bar_left, rrect.center().y - 1.5),
+                        pos2(bar_right, rrect.center().y + 1.5),
                     ),
                     share,
                 );
@@ -2383,33 +2532,202 @@ fn render_flat_results(
                     } else {
                         PendingAction::ShowInExplorer(id)
                     });
-                } else if resp.clicked() {
+                } else if resp.clicked() || resp.secondary_clicked() {
                     action = Some(PendingAction::SelectNode(id));
                 }
 
+                let full_path = tree.full_path(id);
+                let tip_path = full_path.to_string_lossy().into_owned();
+                resp.clone().on_hover_text(tip_path);
                 resp.context_menu(|ui| {
-                    let full_path = tree.full_path(id);
-                    if node.is_dir && ui.button("Open Folder").clicked() {
-                        action = Some(PendingAction::OpenFolder(full_path.clone()));
-                        ui.close();
-                    }
-                    if !node.is_dir && ui.button("Show in Explorer View").clicked() {
-                        action = Some(PendingAction::ShowInExplorer(id));
-                        ui.close();
-                    }
-                    if ui.button("Reveal in Explorer").clicked() {
-                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Copy Path").clicked() {
-                        action = Some(PendingAction::CopyPath(full_path));
-                        ui.close();
+                    if let Some(menu_act) =
+                        render_arke_context_menu(ui, id, node.is_dir, &full_path, !node.is_dir)
+                    {
+                        action = Some(menu_act);
                     }
                 });
             }
         });
 
     action
+}
+
+/// Shared Arke-style right-click context menu:
+/// - Top compact quick-action icon strip (Open / Reveal / Copy Path)
+/// - Crisp hairline divider
+/// - Clean icon + label + muted shortcut hint rows
+fn render_arke_context_menu(
+    ui: &mut Ui,
+    node_id: NodeId,
+    is_dir: bool,
+    full_path: &std::path::Path,
+    show_in_explorer: bool,
+) -> Option<PendingAction> {
+    let mut action = None;
+    ui.set_min_width(214.0);
+    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+
+    // Top compact quick-action icon strip
+    ui.horizontal(|ui| {
+        if is_dir
+            && render_ctx_quick_icon(
+                ui,
+                Id::unique(("ctx_q_open", node_id)),
+                "Open Folder",
+                |p, c, col| icons::draw_folder(p, c, 13.0, col),
+            )
+        {
+            action = Some(PendingAction::OpenFolder(full_path.to_path_buf()));
+            ui.close();
+        }
+        if render_ctx_quick_icon(
+            ui,
+            Id::unique(("ctx_q_rev", node_id)),
+            "Reveal in Explorer (Ctrl+Shift+E)",
+            |p, c, col| icons::draw_reveal(p, c, 13.0, col),
+        ) {
+            action = Some(PendingAction::RevealInExplorer(full_path.to_path_buf()));
+            ui.close();
+        }
+        if render_ctx_quick_icon(
+            ui,
+            Id::unique(("ctx_q_copy", node_id)),
+            "Copy Path (Ctrl+C)",
+            |p, c, col| icons::draw_copy(p, c, 13.0, col),
+        ) {
+            action = Some(PendingAction::CopyPath(full_path.to_path_buf()));
+            ui.close();
+        }
+    });
+
+    // Subtle hairline separator
+    let (div_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            pos2(div_rect.left() + 4.0, div_rect.center().y),
+            pos2(div_rect.right() - 4.0, div_rect.center().y),
+        ],
+        theme::hairline_stroke(),
+    );
+
+    if is_dir
+        && render_ctx_menu_row(
+            ui,
+            Id::unique(("ctx_open", node_id)),
+            "Open Folder",
+            "Enter",
+            |p, c, col| icons::draw_folder(p, c, 12.5, col),
+        )
+    {
+        action = Some(PendingAction::OpenFolder(full_path.to_path_buf()));
+        ui.close();
+    }
+
+    if show_in_explorer
+        && render_ctx_menu_row(
+            ui,
+            Id::unique(("ctx_show", node_id)),
+            "Show in Explorer View",
+            "",
+            |p, c, col| icons::draw_enter(p, c, 12.0, col),
+        )
+    {
+        action = Some(PendingAction::ShowInExplorer(node_id));
+        ui.close();
+    }
+
+    if render_ctx_menu_row(
+        ui,
+        Id::unique(("ctx_reveal", node_id)),
+        "Reveal in Explorer",
+        "Ctrl+Shift+E",
+        |p, c, col| icons::draw_reveal(p, c, 12.5, col),
+    ) {
+        action = Some(PendingAction::RevealInExplorer(full_path.to_path_buf()));
+        ui.close();
+    }
+
+    if render_ctx_menu_row(
+        ui,
+        Id::unique(("ctx_copy", node_id)),
+        "Copy Path",
+        "Ctrl+C",
+        |p, c, col| icons::draw_copy(p, c, 12.5, col),
+    ) {
+        action = Some(PendingAction::CopyPath(full_path.to_path_buf()));
+        ui.close();
+    }
+
+    action
+}
+
+fn render_ctx_quick_icon(
+    ui: &mut Ui,
+    _id: Id,
+    tooltip: &str,
+    draw: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_PRESSED);
+    } else if resp.hovered() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
+    }
+    draw(
+        p,
+        rect.center(),
+        if resp.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    resp.clone().on_hover_text(tooltip);
+    resp.clicked()
+}
+
+fn render_ctx_menu_row(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    shortcut: &str,
+    draw: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let _ = id;
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_PRESSED);
+    } else if resp.hovered() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
+    }
+    draw(
+        p,
+        pos2(rect.left() + 14.0, rect.center().y),
+        if resp.hovered() {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    p.text(
+        pos2(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        theme::TEXT_PRIMARY,
+    );
+    if !shortcut.is_empty() {
+        p.text(
+            pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            shortcut,
+            FontId::monospace(10.0),
+            theme::TEXT_DISABLED,
+        );
+    }
+    resp.clicked()
 }
 
 struct TableCols {

@@ -321,3 +321,69 @@ pub fn draw_win_close(painter: &Painter, center: Pos2, color: Color32) {
         stroke,
     );
 }
+
+/// Minimal clipboard copy icon for context menu quick actions.
+pub fn draw_copy(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(ICON_STROKE, color);
+    let front = Rect::from_center_size(
+        pos2(center.x + size * 0.12, center.y + size * 0.12),
+        vec2(size * 0.56, size * 0.66),
+    );
+    painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    let bx0 = center.x - size * 0.36;
+    let by0 = center.y - size * 0.38;
+    painter.line_segment([pos2(bx0, by0 + size * 0.50), pos2(bx0, by0)], stroke);
+    painter.line_segment([pos2(bx0, by0), pos2(bx0 + size * 0.44, by0)], stroke);
+}
+
+/// Minimal arrow-in-box icon for Reveal in Explorer / external open.
+pub fn draw_reveal(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(ICON_STROKE, color);
+    let half = size * 0.38;
+    let x0 = center.x - half;
+    let y0 = center.y - half;
+    let x1 = center.x + half;
+    let y1 = center.y + half;
+    painter.line_segment([pos2(x0, y0 + 2.0), pos2(x0, y1)], stroke);
+    painter.line_segment([pos2(x0, y1), pos2(x1 - 2.0, y1)], stroke);
+    painter.line_segment([pos2(x0, y0 + 2.0), pos2(center.x - 0.5, y0 + 2.0)], stroke);
+    painter.line_segment([pos2(x1 - 2.0, y1), pos2(x1 - 2.0, center.y + 0.5)], stroke);
+    // Diagonal arrow top-right
+    painter.line_segment([pos2(center.x - 1.0, center.y + 1.0), pos2(x1, y0)], stroke);
+    painter.line_segment([pos2(x1 - 3.6, y0), pos2(x1, y0)], stroke);
+    painter.line_segment([pos2(x1, y0), pos2(x1, y0 + 3.6)], stroke);
+}
+
+/// Minimal right-pointing chevron / enter indicator for opening items.
+pub fn draw_enter(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(ICON_STROKE, color);
+    let half = size * 0.36;
+    painter.line_segment(
+        [
+            pos2(center.x + half, center.y - half),
+            pos2(center.x + half, center.y + 1.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + half, center.y + 1.5),
+            pos2(center.x - half, center.y + 1.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - half, center.y + 1.5),
+            pos2(center.x - half + 3.0, center.y - 1.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - half, center.y + 1.5),
+            pos2(center.x - half + 3.0, center.y + 4.5),
+        ],
+        stroke,
+    );
+}

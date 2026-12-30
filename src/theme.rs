@@ -20,7 +20,9 @@ pub const BG_BAR_TRANSLUCENT: Color32 = Color32::from_rgba_premultiplied(14, 17,
 // Recessed controls, hairlines, and states (premultiplied RGBA)
 pub const BG_SURFACE: Color32 = Color32::from_rgba_premultiplied(20, 24, 32, 238);
 pub const BG_SURFACE_SOLID: Color32 = Color32::from_rgb(0x15, 0x1A, 0x22);
-pub const BG_TOOLTIP: Color32 = Color32::from_rgb(0x14, 0x19, 0x21);
+pub const BG_TOOLTIP: Color32 = Color32::from_rgb(0x15, 0x1A, 0x22);
+pub const BORDER_POPUP: Color32 = Color32::from_rgb(0x2B, 0x32, 0x3D);
+pub const MENU_CORNER_RADIUS: CornerRadius = CornerRadius::same(6);
 pub const BG_RECESSED: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
 pub const BG_HOVER: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);
 pub const BG_PRESSED: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
@@ -156,9 +158,9 @@ pub fn apply_theme(ctx: &Context) -> FontReport {
     visuals.window_fill = BG_TOOLTIP;
     visuals.extreme_bg_color = Color32::from_rgba_premultiplied(8, 10, 14, 215);
     visuals.faint_bg_color = BG_SURFACE;
-    visuals.window_stroke = strong_hairline_stroke();
-    visuals.window_corner_radius = CONTROL_CORNER_RADIUS;
-    visuals.menu_corner_radius = CONTROL_CORNER_RADIUS;
+    visuals.window_stroke = Stroke::new(1.0, BORDER_POPUP);
+    visuals.window_corner_radius = MENU_CORNER_RADIUS;
+    visuals.menu_corner_radius = MENU_CORNER_RADIUS;
     visuals.window_shadow = Shadow::NONE;
     visuals.popup_shadow = Shadow::NONE;
 

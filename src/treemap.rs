@@ -13,7 +13,7 @@ const MAX_SIBLINGS_PER_LEVEL: usize = 60;
 const MIN_TILE_AREA_PX2: f32 = 16.0;
 const NEST_MIN_WIDTH: f32 = 140.0;
 const NEST_MIN_HEIGHT: f32 = 100.0;
-const NEST_HEADER_HEIGHT: f32 = 20.0;
+const NEST_HEADER_HEIGHT: f32 = 19.0;
 const TILE_GAP: f32 = 2.0;
 const TILE_RADIUS: u8 = 2;
 const LABEL_MIN_WIDTH: f32 = 64.0;
@@ -21,18 +21,18 @@ const LABEL_MIN_HEIGHT: f32 = 28.0;
 const SIZE_LABEL_MIN_HEIGHT: f32 = 46.0;
 const SIZE_TOLERANCE_PX: f32 = 0.5;
 
-const STROKE_SELECTED: Color32 = Color32::from_rgb(0x4A, 0x8F, 0xE7);
-const STROKE_HOVERED: Color32 = Color32::from_rgb(0x8B, 0xB9, 0xF8);
-const FILL_OTHER: Color32 = Color32::from_rgb(0x23, 0x2A, 0x34);
+const STROKE_SELECTED: Color32 = Color32::from_rgb(0x4C, 0x9A, 0xFF);
+const STROKE_HOVERED: Color32 = Color32::from_rgb(0x79, 0xB8, 0xFF);
+const FILL_OTHER: Color32 = Color32::from_rgb(0x20, 0x26, 0x31);
 
-// Restrained 6-tone matte dark palette (slate-blues, steel-teals, cool graphites)
+// Harmonized Arke dark palette: cool deep navies, slate-blues, and steel-teals
 const PALETTE: [Color32; 6] = [
-    Color32::from_rgb(0x2E, 0x4F, 0x77),
-    Color32::from_rgb(0x35, 0x5B, 0x8A),
-    Color32::from_rgb(0x2D, 0x5F, 0x6A),
-    Color32::from_rgb(0x3A, 0x7C, 0x88),
-    Color32::from_rgb(0x36, 0x41, 0x52),
-    Color32::from_rgb(0x2B, 0x34, 0x42),
+    Color32::from_rgb(0x25, 0x3E, 0x60),
+    Color32::from_rgb(0x2A, 0x4A, 0x73),
+    Color32::from_rgb(0x22, 0x4A, 0x56),
+    Color32::from_rgb(0x2B, 0x5D, 0x69),
+    Color32::from_rgb(0x2C, 0x36, 0x46),
+    Color32::from_rgb(0x23, 0x2B, 0x38),
 ];
 
 #[derive(Debug, Clone)]
