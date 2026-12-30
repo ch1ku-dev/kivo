@@ -6,22 +6,26 @@ use std::{
 
 use eframe::CreationContext;
 use egui::{
-    Align, Align2, CentralPanel, Color32, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Panel,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id,
+    Key, Layout, Margin, Modifiers, Panel, Rect, ResizeDirection, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, ViewportCommand,
 };
 
 use crate::{
     drives::{self, format_bytes, DriveInfo},
+    icons,
     model::{NodeId, ScanTree},
     scanner::{self, ScanEvent, ScanHandle},
     shell, theme,
     treemap::{self, TreemapCache},
+    window_fx::{self, BackdropKind},
 };
 
 const SCAN_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const LARGEST_FILES_LIMIT: usize = 200;
 const SEARCH_RESULTS_LIMIT: usize = 200;
+const RESIZE_MARGIN: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -217,6 +221,8 @@ enum ScanState {
 }
 
 enum PendingAction {
+    SelectDrive(String),
+    StartScan(PathBuf),
     NavigateDir(NodeId),
     NavigateUp,
     ToggleSort(SortColumn),
@@ -226,6 +232,7 @@ enum PendingAction {
     RevealInExplorer(PathBuf),
     CopyPath(PathBuf),
     SwitchView(ActiveView),
+    RefreshDrives,
 }
 
 pub struct KivoApp {
@@ -234,14 +241,18 @@ pub struct KivoApp {
     scan_state: ScanState,
     scan_generation: u64,
     active_view: ActiveView,
+    sidebar_collapsed: bool,
     search_query: String,
     search_focus_requested: bool,
     status_toast: Option<(String, Instant)>,
+    window_effects_applied: bool,
+    backdrop: BackdropKind,
+    font_report: theme::FontReport,
 }
 
 impl KivoApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
-        theme::apply_theme(&cc.egui_ctx);
+        let font_report = theme::apply_theme(&cc.egui_ctx);
 
         let mut app = Self {
             drives: Vec::new(),
@@ -249,9 +260,13 @@ impl KivoApp {
             scan_state: ScanState::Idle,
             scan_generation: 0,
             active_view: ActiveView::Explorer,
+            sidebar_collapsed: false,
             search_query: String::new(),
             search_focus_requested: false,
             status_toast: None,
+            window_effects_applied: false,
+            backdrop: BackdropKind::Solid,
+            font_report,
         };
         app.refresh_drives();
         app
@@ -261,7 +276,6 @@ impl KivoApp {
         let previous = self.selected_drive.clone();
         self.drives = drives::list_drives();
 
-        // Keep previously selected drive if it is still available; otherwise pick the first.
         self.selected_drive = match previous {
             Some(ref root) if self.drives.iter().any(|d| &d.root == root) => Some(root.clone()),
             _ => self.drives.first().map(|d| d.root.clone()),
@@ -274,11 +288,6 @@ impl KivoApp {
 
     fn has_scan(&self) -> bool {
         matches!(self.scan_state, ScanState::Finished(_))
-    }
-
-    fn selected_drive_info(&self) -> Option<&DriveInfo> {
-        let root = self.selected_drive.as_deref()?;
-        self.drives.iter().find(|d| d.root == root)
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -365,7 +374,6 @@ impl KivoApp {
             self.scan_state = next_state;
         }
 
-        // Expire transient toast without continuous polling.
         if let Some((_, created_at)) = &self.status_toast {
             let elapsed = created_at.elapsed();
             if elapsed >= TOAST_DURATION {
@@ -375,13 +383,17 @@ impl KivoApp {
             }
         }
 
-        // Request periodic repaints ONLY while a scan is actively running.
         if self.is_scanning() {
             ctx.request_repaint_after(SCAN_REPAINT_INTERVAL);
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            return;
+        }
+
         if !self.has_scan() {
             return;
         }
@@ -389,26 +401,24 @@ impl KivoApp {
         let search_id = Self::search_widget_id();
         let search_has_focus = ctx.memory(|m| m.has_focus(search_id));
 
-        let focus_search = ctx.input_mut(|i| {
+        if ctx.input_mut(|i| {
             i.consume_key(Modifiers::COMMAND, Key::P) || i.consume_key(Modifiers::COMMAND, Key::F)
-        });
-        if focus_search {
+        }) {
             self.active_view = ActiveView::Search;
             self.search_focus_requested = true;
             return;
         }
 
-        let pressed_escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if pressed_escape && (search_has_focus || self.active_view == ActiveView::Search) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            && (search_has_focus || self.active_view == ActiveView::Search)
+        {
             self.search_query.clear();
             self.active_view = ActiveView::Explorer;
             ctx.memory_mut(|m| m.surrender_focus(search_id));
             return;
         }
 
-        let reveal_shortcut =
-            ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E));
-        if reveal_shortcut {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
             let target_path = match &self.scan_state {
                 ScanState::Finished(session) => {
                     session.selected_node.map(|id| session.tree.full_path(id))
@@ -426,14 +436,11 @@ impl KivoApp {
         }
 
         if matches!(self.active_view, ActiveView::Explorer | ActiveView::Treemap) {
-            let pressed_back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
-            if pressed_back {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
                 self.apply_action(ctx, PendingAction::NavigateUp);
                 return;
             }
-
-            let pressed_enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            if pressed_enter {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                 let selected_dir = match &self.scan_state {
                     ScanState::Finished(session) => session
                         .selected_node
@@ -449,6 +456,16 @@ impl KivoApp {
 
     fn apply_action(&mut self, ctx: &egui::Context, action: PendingAction) {
         match action {
+            PendingAction::SelectDrive(root) => {
+                self.selected_drive = Some(root);
+            }
+            PendingAction::StartScan(path) => {
+                let root_str = path.to_string_lossy().into_owned();
+                if self.drives.iter().any(|d| d.root == root_str) {
+                    self.selected_drive = Some(root_str);
+                }
+                self.start_scan(path);
+            }
             PendingAction::NavigateDir(dir_id) => {
                 if let ScanState::Finished(session) = &mut self.scan_state {
                     session.navigate_to(dir_id);
@@ -496,228 +513,440 @@ impl KivoApp {
                     self.search_focus_requested = true;
                 }
             }
+            PendingAction::RefreshDrives => {
+                self.refresh_drives();
+                self.set_toast("Drives refreshed");
+            }
         }
     }
 
     fn render_top_bar(&mut self, ui: &mut Ui) {
+        let translucent = self.backdrop.is_translucent();
         let scanning = self.is_scanning();
         let has_scan = self.has_scan();
         let can_scan = !scanning && self.selected_drive.is_some();
+        let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut pending: Option<PendingAction> = None;
 
         let resp = Panel::top("top_bar")
-            .exact_size(46.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .inner_margin(Margin::symmetric(16, 0)),
-            )
+            .exact_size(theme::TOP_BAR_HEIGHT)
+            .frame(Frame::new().fill(theme::bar_fill(translucent)))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Subtle accent indicator dot
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, theme::ACCENT);
+                let bar_rect = ui.max_rect();
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("KIVO")
-                            .strong()
-                            .size(15.0)
-                            .color(theme::TEXT_PRIMARY),
+                // Background drag / double-click maximize sensor placed underneath controls.
+                let drag_resp = ui.interact(
+                    bar_rect,
+                    Id::unique("titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                }
+
+                // Right-side native window caption buttons (40x38 each).
+                let cap_w = 40.0;
+                let cap_total_w = cap_w * 3.0;
+                let cap_rect = Rect::from_min_max(
+                    pos2(bar_rect.right() - cap_total_w, bar_rect.top()),
+                    bar_rect.right_bottom(),
+                );
+                render_caption_buttons(ui, cap_rect, is_maximized);
+
+                // Left-side sidebar toggle + KIVO mark + wordmark.
+                let mut left_x = bar_rect.left() + 8.0;
+                let toggle_rect = Rect::from_center_size(
+                    pos2(left_x + 13.0, bar_rect.center().y),
+                    vec2(26.0, 26.0),
+                );
+                let toggle_resp =
+                    ui.interact(toggle_rect, Id::unique("sidebar_toggle"), Sense::click());
+                if toggle_resp.hovered() {
+                    ui.painter().rect_filled(
+                        toggle_rect,
+                        theme::CONTROL_CORNER_RADIUS,
+                        theme::BG_HOVER,
                     );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh_btn = egui::Button::new(
-                            RichText::new("Refresh Drives").color(theme::TEXT_PRIMARY),
-                        )
-                        .fill(theme::BG_ELEVATED)
-                        .stroke(theme::hairline_stroke())
-                        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                        .min_size(Vec2::new(108.0, 28.0));
-
-                        if ui.add(refresh_btn).clicked() {
-                            self.refresh_drives();
-                        }
-
-                        let open_text_color = if scanning {
-                            theme::TEXT_DISABLED
-                        } else {
-                            theme::TEXT_PRIMARY
-                        };
-                        let open_btn =
-                            egui::Button::new(RichText::new("Open Folder…").color(open_text_color))
-                                .fill(if scanning {
-                                    theme::BG_SURFACE
-                                } else {
-                                    theme::BG_ELEVATED
-                                })
-                                .stroke(theme::hairline_stroke())
-                                .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                                .min_size(Vec2::new(104.0, 28.0));
-
-                        if ui.add_enabled(!scanning, open_btn).clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                self.start_scan(folder);
-                            }
-                        }
-
-                        let scan_fill = if can_scan {
-                            theme::ACCENT
-                        } else {
-                            theme::BG_SURFACE
-                        };
-                        let scan_stroke = if can_scan {
-                            Stroke::new(1.0, theme::ACCENT)
-                        } else {
-                            theme::hairline_stroke()
-                        };
-                        let scan_text_color = if can_scan {
-                            Color32::from_rgb(0xFF, 0xFF, 0xFF)
-                        } else {
-                            theme::TEXT_DISABLED
-                        };
-                        let scan_btn =
-                            egui::Button::new(RichText::new("Scan").color(scan_text_color))
-                                .fill(scan_fill)
-                                .stroke(scan_stroke)
-                                .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                                .min_size(Vec2::new(68.0, 28.0));
-
-                        if ui.add_enabled(can_scan, scan_btn).clicked() {
-                            if let Some(root) = self.selected_drive.clone() {
-                                self.start_scan(PathBuf::from(root));
-                            }
-                        }
-
-                        // Search box (interactive once a scan is loaded)
-                        if has_scan {
-                            let search_id = Self::search_widget_id();
-                            let box_size = Vec2::new(248.0, 28.0);
-                            let (box_rect, _) = ui.allocate_exact_size(box_size, Sense::hover());
-                            ui.painter().rect(
-                                box_rect,
-                                theme::CONTROL_CORNER_RADIUS,
-                                theme::BG_CANVAS,
-                                theme::hairline_stroke(),
-                                egui::StrokeKind::Inside,
-                            );
-
-                            let inner_rect = box_rect.shrink2(Vec2::new(10.0, 2.0));
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(inner_rect)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                                |ui| {
-                                    let edit_width = if self.search_query.is_empty() {
-                                        inner_rect.width()
-                                    } else {
-                                        (inner_rect.width() - 24.0).max(40.0)
-                                    };
-                                    let edit = TextEdit::singleline(&mut self.search_query)
-                                        .id(search_id)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(edit_width)
-                                        .align(Align2::LEFT_CENTER)
-                                        .hint_text(
-                                            RichText::new("Search files…  Ctrl+P")
-                                                .color(theme::TEXT_DISABLED),
-                                        )
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .font(FontId::proportional(12.5));
-
-                                    let edit_resp = ui.add(edit);
-
-                                    if self.search_focus_requested {
-                                        edit_resp.request_focus();
-                                        self.search_focus_requested = false;
-                                    }
-
-                                    if edit_resp.changed() && !self.search_query.trim().is_empty() {
-                                        self.active_view = ActiveView::Search;
-                                    }
-
-                                    if !self.search_query.is_empty() {
-                                        let clear_btn = egui::Button::new(
-                                            RichText::new("×")
-                                                .size(13.5)
-                                                .color(theme::TEXT_SECONDARY),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .min_size(Vec2::new(18.0, 18.0));
-                                        if ui.add(clear_btn).clicked() {
-                                            self.search_query.clear();
-                                            if self.active_view == ActiveView::Search {
-                                                self.active_view = ActiveView::Explorer;
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        } else {
-                            let search_size = Vec2::new(248.0, 28.0);
-                            let (search_rect, _) =
-                                ui.allocate_exact_size(search_size, Sense::hover());
-                            let painter = ui.painter();
-                            painter.rect(
-                                search_rect,
-                                theme::CONTROL_CORNER_RADIUS,
-                                theme::BG_CANVAS,
-                                theme::hairline_stroke(),
-                                egui::StrokeKind::Inside,
-                            );
-                            painter.text(
-                                search_rect.left_center() + Vec2::new(10.0, 0.0),
-                                Align2::LEFT_CENTER,
-                                "Search files & folders...",
-                                FontId::proportional(12.5),
-                                theme::TEXT_DISABLED,
-                            );
-                            painter.text(
-                                search_rect.right_center() + Vec2::new(-10.0, 0.0),
-                                Align2::RIGHT_CENTER,
-                                "Ctrl+P",
-                                FontId::monospace(11.0),
-                                theme::TEXT_DISABLED,
-                            );
-                        }
-                    });
+                }
+                icons::draw_sidebar_toggle(
+                    ui.painter(),
+                    toggle_rect.center(),
+                    13.5,
+                    if self.sidebar_collapsed {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                );
+                if toggle_resp.clicked() {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+                toggle_resp.on_hover_text(if self.sidebar_collapsed {
+                    "Expand sidebar (Ctrl+B)"
+                } else {
+                    "Collapse sidebar (Ctrl+B)"
                 });
+                left_x += 34.0;
+
+                icons::draw_kivo_mark(
+                    ui.painter(),
+                    pos2(left_x + 7.0, bar_rect.center().y),
+                    13.0,
+                    theme::ACCENT,
+                );
+                left_x += 20.0;
+                ui.painter().text(
+                    pos2(left_x, bar_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "KIVO",
+                    FontId::proportional(12.5),
+                    theme::TEXT_PRIMARY,
+                );
+                left_x += 44.0;
+
+                // Right action cluster (left of caption buttons).
+                let mut right_x = cap_rect.left() - 10.0;
+                // Subtle hairline divider before caption buttons.
+                ui.painter().line_segment(
+                    [
+                        pos2(cap_rect.left() - 1.0, bar_rect.center().y - 8.0),
+                        pos2(cap_rect.left() - 1.0, bar_rect.center().y + 8.0),
+                    ],
+                    theme::hairline_stroke(),
+                );
+
+                // Folder picker button.
+                let folder_w = 68.0;
+                let folder_rect = Rect::from_min_max(
+                    pos2(right_x - folder_w, bar_rect.center().y - 12.0),
+                    pos2(right_x, bar_rect.center().y + 12.0),
+                );
+                if render_toolbar_button(
+                    ui,
+                    folder_rect,
+                    Id::unique("tb_folder"),
+                    "Folder",
+                    !scanning,
+                    false,
+                    |p, c, col| icons::draw_folder(p, c, 12.0, col),
+                ) {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        pending = Some(PendingAction::StartScan(folder));
+                    }
+                }
+                right_x = folder_rect.left() - 6.0;
+
+                // Scan button.
+                let scan_w = 58.0;
+                let scan_rect = Rect::from_min_max(
+                    pos2(right_x - scan_w, bar_rect.center().y - 12.0),
+                    pos2(right_x, bar_rect.center().y + 12.0),
+                );
+                if render_toolbar_button(
+                    ui,
+                    scan_rect,
+                    Id::unique("tb_scan"),
+                    "Scan",
+                    can_scan,
+                    can_scan,
+                    |p, c, col| icons::draw_scan_play(p, c, 11.5, col),
+                ) {
+                    if let Some(root) = self.selected_drive.clone() {
+                        pending = Some(PendingAction::StartScan(PathBuf::from(root)));
+                    }
+                }
+                right_x = scan_rect.left() - 8.0;
+
+                // Compact recessed search pill.
+                let search_w = 176.0_f32.min((right_x - left_x - 160.0).max(110.0));
+                let search_rect = Rect::from_min_max(
+                    pos2(right_x - search_w, bar_rect.center().y - 12.0),
+                    pos2(right_x, bar_rect.center().y + 12.0),
+                );
+                self.render_search_pill(ui, search_rect, has_scan);
+                right_x = search_rect.left() - 8.0;
+
+                // Compact Up arrow button + recessed address/breadcrumb capsule.
+                let can_up = matches!(
+                    &self.scan_state,
+                    ScanState::Finished(s) if s.current_dir != s.tree.root_id
+                );
+                let up_rect = Rect::from_min_max(
+                    pos2(left_x, bar_rect.center().y - 12.0),
+                    pos2(left_x + 24.0, bar_rect.center().y + 12.0),
+                );
+                let up_resp = ui.interact(
+                    up_rect,
+                    Id::unique("tb_up"),
+                    if can_up {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                if can_up && up_resp.hovered() {
+                    ui.painter().rect_filled(
+                        up_rect,
+                        theme::CONTROL_CORNER_RADIUS,
+                        theme::BG_HOVER,
+                    );
+                }
+                icons::draw_up_arrow(
+                    ui.painter(),
+                    up_rect.center(),
+                    11.5,
+                    if can_up {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_DISABLED
+                    },
+                );
+                if can_up && up_resp.clicked() {
+                    pending = Some(PendingAction::NavigateUp);
+                }
+                left_x = up_rect.right() + 6.0;
+
+                if right_x > left_x + 80.0 {
+                    let addr_rect = Rect::from_min_max(
+                        pos2(left_x, bar_rect.center().y - 12.0),
+                        pos2(right_x, bar_rect.center().y + 12.0),
+                    );
+                    if let Some(act) = self.render_address_bar(ui, addr_rect) {
+                        pending = Some(act);
+                    }
+                }
             });
 
         let rect = resp.response.rect;
         ui.painter().line_segment(
             [
-                egui::pos2(rect.left(), rect.bottom() - 0.5),
-                egui::pos2(rect.right(), rect.bottom() - 0.5),
+                pos2(rect.left(), rect.bottom() - 0.5),
+                pos2(rect.right(), rect.bottom() - 0.5),
             ],
             theme::hairline_stroke(),
         );
+
+        if let Some(act) = pending {
+            let ctx = ui.ctx().clone();
+            self.apply_action(&ctx, act);
+        }
+    }
+
+    fn render_search_pill(&mut self, ui: &mut Ui, rect: Rect, has_scan: bool) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            theme::CONTROL_CORNER_RADIUS,
+            theme::BG_RECESSED,
+            theme::recessed_stroke(),
+            StrokeKind::Inside,
+        );
+        icons::draw_search(
+            painter,
+            pos2(rect.left() + 13.0, rect.center().y),
+            11.5,
+            theme::TEXT_DISABLED,
+        );
+
+        if !has_scan {
+            painter.text(
+                pos2(rect.left() + 25.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "Search",
+                FontId::proportional(12.0),
+                theme::TEXT_DISABLED,
+            );
+            painter.text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                "Ctrl+P",
+                FontId::monospace(10.5),
+                theme::TEXT_DISABLED,
+            );
+            return;
+        }
+
+        let inner = Rect::from_min_max(
+            pos2(rect.left() + 23.0, rect.top() + 2.0),
+            pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+        );
+        let search_id = Self::search_widget_id();
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let edit_w = if self.search_query.is_empty() {
+                    inner.width()
+                } else {
+                    (inner.width() - 18.0).max(32.0)
+                };
+                let edit = TextEdit::singleline(&mut self.search_query)
+                    .id(search_id)
+                    .frame(Frame::NONE)
+                    .desired_width(edit_w)
+                    .align(Align2::LEFT_CENTER)
+                    .hint_text(RichText::new("Search… (Ctrl+P)").color(theme::TEXT_DISABLED))
+                    .text_color(theme::TEXT_PRIMARY)
+                    .font(FontId::proportional(12.0));
+
+                let resp = ui.add(edit);
+                if self.search_focus_requested {
+                    resp.request_focus();
+                    self.search_focus_requested = false;
+                }
+                if resp.changed() && !self.search_query.trim().is_empty() {
+                    self.active_view = ActiveView::Search;
+                }
+                if !self.search_query.is_empty() {
+                    let clr = ui.add(
+                        egui::Button::new(
+                            RichText::new("×").size(12.5).color(theme::TEXT_SECONDARY),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(vec2(16.0, 16.0)),
+                    );
+                    if clr.clicked() {
+                        self.search_query.clear();
+                        if self.active_view == ActiveView::Search {
+                            self.active_view = ActiveView::Explorer;
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn render_address_bar(&self, ui: &mut Ui, rect: Rect) -> Option<PendingAction> {
+        let mut action = None;
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            theme::CONTROL_CORNER_RADIUS,
+            theme::BG_RECESSED,
+            theme::recessed_stroke(),
+            StrokeKind::Inside,
+        );
+
+        let inner = rect.shrink2(vec2(8.0, 0.0));
+        match &self.scan_state {
+            ScanState::Idle | ScanState::Cancelled { .. } => {
+                icons::draw_drive(
+                    painter,
+                    pos2(inner.left() + 7.0, inner.center().y),
+                    12.0,
+                    theme::TEXT_SECONDARY,
+                );
+                painter.text(
+                    pos2(inner.left() + 20.0, inner.center().y),
+                    Align2::LEFT_CENTER,
+                    "This PC",
+                    FontId::proportional(12.0),
+                    theme::TEXT_SECONDARY,
+                );
+            }
+            ScanState::Scanning(active) => {
+                let text = format!(
+                    "Scanning {}",
+                    truncate_middle(&active.root_path.to_string_lossy(), 48)
+                );
+                painter.text(
+                    pos2(inner.left() + 2.0, inner.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    FontId::monospace(11.5),
+                    theme::ACCENT_TEXT,
+                );
+            }
+            ScanState::Finished(session) => {
+                let chain = session.tree.ancestors(session.current_dir);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ScrollArea::horizontal()
+                            .id_salt("addr_breadcrumbs")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (idx, &ancestor_id) in chain.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.label(
+                                                RichText::new("›")
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_DISABLED),
+                                            );
+                                        }
+                                        let Some(node) = session.tree.node(ancestor_id) else {
+                                            continue;
+                                        };
+                                        let is_current = ancestor_id == session.current_dir;
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(&node.name)
+                                                    .font(FontId::monospace(11.5))
+                                                    .color(if is_current {
+                                                        theme::TEXT_PRIMARY
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    }),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(theme::CONTROL_CORNER_RADIUS),
+                                        );
+                                        if btn.clicked() && !is_current {
+                                            action = Some(PendingAction::NavigateDir(ancestor_id));
+                                        }
+                                    }
+                                });
+                            });
+                    },
+                );
+            }
+        }
+
+        action
     }
 
     fn render_status_bar(&self, ui: &mut Ui) {
-        let status_text = if let Some((toast, _)) = &self.status_toast {
+        let translucent = self.backdrop.is_translucent();
+        let left_text = if let Some((toast, _)) = &self.status_toast {
             toast.clone()
         } else {
             match &self.scan_state {
                 ScanState::Idle => {
                     let count = self.drives.len();
-                    let noun = if count == 1 { "drive" } else { "drives" };
-                    format!("{count} {noun} detected · Read-only mode")
+                    format!(
+                        "{count} {} · Read-only",
+                        if count == 1 { "drive" } else { "drives" }
+                    )
                 }
                 ScanState::Scanning(active) => {
                     if active.cancelling {
-                        "Cancelling scan… · Read-only mode".to_owned()
+                        "Cancelling scan…".to_owned()
                     } else {
-                        "Scanning…".to_owned()
+                        format!(
+                            "Scanning · {} files · {}",
+                            format_count(active.files),
+                            format_bytes(active.bytes)
+                        )
                     }
                 }
                 ScanState::Cancelled { .. } => "Scan cancelled".to_owned(),
                 ScanState::Finished(session) => {
                     let total = session.tree.root().map_or(0, |r| r.total_size);
                     format!(
-                        "Scanned {} in {} · {} access denied · Read-only mode",
+                        "{} · {} files · {} · {} denied",
                         format_bytes(total),
+                        format_count(session.tree.root().map_or(0, |r| r.file_count)),
                         format_duration(session.tree.elapsed),
                         format_count(session.tree.access_denied),
                     )
@@ -725,29 +954,36 @@ impl KivoApp {
             }
         };
 
-        let status_color = if self.status_toast.is_some() {
+        let left_color = if self.status_toast.is_some() {
             theme::TEXT_PRIMARY
         } else {
             theme::TEXT_SECONDARY
         };
 
         let resp = Panel::bottom("status_bar")
-            .exact_size(28.0)
+            .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(
                 Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .inner_margin(Margin::symmetric(16, 0)),
+                    .fill(theme::bar_fill(translucent))
+                    .inner_margin(Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(status_text).size(11.5).color(status_color));
+                    ui.label(RichText::new(left_text).size(11.0).color(left_color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let hint = if self.has_scan() {
-                            "Ctrl+P Search · Backspace Up · Ctrl+Shift+E Reveal"
+                        let right = if self.has_scan() {
+                            "Ctrl+B Sidebar · Ctrl+P Search · Backspace Up"
                         } else {
-                            "Phase 4 · Treemap"
+                            "Ctrl+B Sidebar · Read-only"
                         };
-                        ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_DISABLED));
+                        let hint_resp =
+                            ui.label(RichText::new(right).size(11.0).color(theme::TEXT_DISABLED));
+                        hint_resp.on_hover_text(format!(
+                            "UI font: {}\nMono font: {}\nBackdrop: {}",
+                            self.font_report.proportional,
+                            self.font_report.monospace,
+                            self.backdrop.label()
+                        ));
                     });
                 });
             });
@@ -755,170 +991,292 @@ impl KivoApp {
         let rect = resp.response.rect;
         ui.painter().line_segment(
             [
-                egui::pos2(rect.left(), rect.top() + 0.5),
-                egui::pos2(rect.right(), rect.top() + 0.5),
+                pos2(rect.left(), rect.top() + 0.5),
+                pos2(rect.right(), rect.top() + 0.5),
             ],
             theme::hairline_stroke(),
         );
     }
 
     fn render_sidebar(&mut self, ui: &mut Ui) {
+        let translucent = self.backdrop.is_translucent();
+        let collapsed = self.sidebar_collapsed;
+        let width = if collapsed {
+            theme::SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            theme::SIDEBAR_EXPANDED_WIDTH
+        };
         let has_scan = self.has_scan();
         let active_view = self.active_view;
-        let mut requested_view: Option<ActiveView> = None;
+        let mut pending: Option<PendingAction> = None;
 
         let resp = Panel::left("sidebar")
-            .exact_size(theme::SIDEBAR_WIDTH)
+            .exact_size(width)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .inner_margin(Margin::symmetric(12, 16)),
+                    .fill(theme::sidebar_fill(translucent))
+                    .inner_margin(Margin::symmetric(if collapsed { 6 } else { 8 }, 10)),
             )
             .show(ui, |ui| {
-                let rect = ui.max_rect();
+                if !collapsed {
+                    ui.label(
+                        RichText::new("  VIEWS")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::TEXT_DISABLED),
+                    );
+                    ui.add_space(2.0);
+                }
 
-                ui.label(
-                    RichText::new("DRIVES")
-                        .size(11.0)
-                        .strong()
-                        .color(theme::TEXT_SECONDARY),
+                for (view, label) in [
+                    (ActiveView::Explorer, "Explorer"),
+                    (ActiveView::Treemap, "Treemap"),
+                    (ActiveView::LargestFiles, "Largest Files"),
+                ] {
+                    if render_sidebar_view_item(
+                        ui,
+                        view,
+                        label,
+                        active_view == view,
+                        has_scan,
+                        collapsed,
+                    ) {
+                        pending = Some(PendingAction::SwitchView(view));
+                    }
+                }
+
+                ui.add_space(10.0);
+                let div_y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [
+                        pos2(ui.max_rect().left() + 4.0, div_y),
+                        pos2(ui.max_rect().right() - 4.0, div_y),
+                    ],
+                    theme::hairline_stroke(),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                let mut newly_selected: Option<String> = None;
+                if !collapsed {
+                    ui.label(
+                        RichText::new("  DRIVES")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::TEXT_DISABLED),
+                    );
+                    ui.add_space(2.0);
+                }
 
                 ScrollArea::vertical()
-                    .id_salt("drives_scroll")
+                    .id_salt("drives_rail")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        if self.drives.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("No accessible drives found.")
-                                    .size(12.5)
-                                    .color(theme::TEXT_DISABLED),
-                            );
-                        } else {
-                            for drive in &self.drives {
-                                let is_selected =
-                                    self.selected_drive.as_deref() == Some(drive.root.as_str());
-                                if render_drive_row(ui, drive, is_selected) {
-                                    newly_selected = Some(drive.root.clone());
-                                }
-                                ui.add_space(6.0);
+                        for drive in &self.drives {
+                            let is_selected =
+                                self.selected_drive.as_deref() == Some(drive.root.as_str());
+                            let (clicked, dbl_clicked) =
+                                render_sidebar_drive_item(ui, drive, is_selected, collapsed);
+                            if dbl_clicked && !self.is_scanning() {
+                                pending =
+                                    Some(PendingAction::StartScan(PathBuf::from(&drive.root)));
+                            } else if clicked {
+                                self.selected_drive = Some(drive.root.clone());
                             }
                         }
                     });
 
-                if let Some(root) = newly_selected {
-                    self.selected_drive = Some(root);
-                }
-
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    let views = [
-                        (ActiveView::Search, "Search", "Ctrl+P"),
-                        (ActiveView::LargestFiles, "Largest Files", "Top 200"),
-                        (ActiveView::Treemap, "Treemap", ""),
-                        (ActiveView::Explorer, "Explorer", ""),
-                    ];
-                    for (view, label, badge) in views {
-                        if render_view_nav_item(ui, label, badge, active_view == view, has_scan) {
-                            requested_view = Some(view);
-                        }
-                        ui.add_space(3.0);
+                    let row_size = vec2(ui.available_width(), 28.0);
+                    let (rrect, rresp) = ui.allocate_exact_size(row_size, Sense::click());
+                    if rresp.hovered() {
+                        ui.painter().rect_filled(
+                            rrect,
+                            theme::CONTROL_CORNER_RADIUS,
+                            theme::BG_HOVER,
+                        );
                     }
-
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("VIEWS")
-                            .size(11.0)
-                            .strong()
-                            .color(theme::TEXT_SECONDARY),
+                    let icon_center = if collapsed {
+                        rrect.center()
+                    } else {
+                        pos2(rrect.left() + 15.0, rrect.center().y)
+                    };
+                    icons::draw_refresh(
+                        ui.painter(),
+                        icon_center,
+                        12.5,
+                        if rresp.hovered() {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
                     );
-                    ui.add_space(8.0);
-                    let line_y = ui.cursor().top();
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(rect.left(), line_y),
-                            egui::pos2(rect.right(), line_y),
-                        ],
-                        theme::hairline_stroke(),
-                    );
-                    ui.add_space(12.0);
+                    if !collapsed {
+                        ui.painter().text(
+                            pos2(rrect.left() + 30.0, rrect.center().y),
+                            Align2::LEFT_CENTER,
+                            "Refresh Drives",
+                            FontId::proportional(12.0),
+                            if rresp.hovered() {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                        );
+                    } else {
+                        rresp.clone().on_hover_text("Refresh Drives");
+                    }
+                    if rresp.clicked() {
+                        pending = Some(PendingAction::RefreshDrives);
+                    }
                 });
             });
 
         let rect = resp.response.rect;
         ui.painter().line_segment(
             [
-                egui::pos2(rect.right() - 0.5, rect.top()),
-                egui::pos2(rect.right() - 0.5, rect.bottom()),
+                pos2(rect.right() - 0.5, rect.top()),
+                pos2(rect.right() - 0.5, rect.bottom()),
             ],
             theme::hairline_stroke(),
         );
 
-        if let Some(view) = requested_view {
+        if let Some(act) = pending {
             let ctx = ui.ctx().clone();
-            self.apply_action(&ctx, PendingAction::SwitchView(view));
+            self.apply_action(&ctx, act);
         }
     }
 
     fn render_main_canvas(&mut self, ui: &mut Ui) {
-        let mut action: Option<PendingAction> = None;
+        let translucent = self.backdrop.is_translucent();
+        let mut pending: Option<PendingAction> = None;
 
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BG_CANVAS)
-                    .inner_margin(Margin::same(24)),
+                    .fill(theme::window_fill(translucent))
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ui, |ui| match &mut self.scan_state {
                 ScanState::Idle => {
-                    render_idle_card(ui, self.selected_drive_info(), None);
+                    pending =
+                        render_this_pc_view(ui, &self.drives, self.selected_drive.as_deref(), None);
                 }
                 ScanState::Cancelled { root_path } => {
-                    let note = format!("Scan cancelled for {}.", root_path.to_string_lossy());
-                    render_idle_card(ui, self.selected_drive_info(), Some(&note));
+                    let note = format!("Scan cancelled for {}", root_path.to_string_lossy());
+                    pending = render_this_pc_view(
+                        ui,
+                        &self.drives,
+                        self.selected_drive.as_deref(),
+                        Some(&note),
+                    );
                 }
                 ScanState::Scanning(active) => {
                     let elapsed = active.started_at.elapsed();
-                    if render_scanning_state(ui, active, elapsed) {
+                    if render_scanning_view(ui, active, elapsed) {
                         active.handle.cancel();
                         active.cancelling = true;
                     }
                 }
-                ScanState::Finished(session) => {
-                    render_summary_header(ui, &session.tree);
-                    ui.add_space(14.0);
-
-                    match self.active_view {
-                        ActiveView::Explorer => {
-                            action = render_explorer_view(ui, session);
-                        }
-                        ActiveView::Treemap => {
-                            action = render_treemap_view(ui, session);
-                        }
-                        ActiveView::LargestFiles => {
-                            action = render_largest_files_view(ui, session);
-                        }
-                        ActiveView::Search => {
-                            session.ensure_search_cache(&self.search_query);
-                            action = render_search_view(ui, session, &self.search_query);
-                        }
+                ScanState::Finished(session) => match self.active_view {
+                    ActiveView::Explorer => {
+                        pending = render_explorer_view(ui, session);
                     }
-                }
+                    ActiveView::Treemap => {
+                        pending = render_treemap_view(ui, session);
+                    }
+                    ActiveView::LargestFiles => {
+                        pending = render_largest_files_view(ui, session);
+                    }
+                    ActiveView::Search => {
+                        session.ensure_search_cache(&self.search_query);
+                        pending = render_search_view(ui, session, &self.search_query);
+                    }
+                },
             });
 
-        if let Some(act) = action {
+        if let Some(act) = pending {
             let ctx = ui.ctx().clone();
             self.apply_action(&ctx, act);
+        }
+    }
+
+    fn handle_frameless_resize(&self, ctx: &egui::Context) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_maximized {
+            return;
+        }
+        let rect = ctx.content_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+
+        let left = (pos.x - rect.left()) <= RESIZE_MARGIN;
+        let right = (rect.right() - pos.x) <= RESIZE_MARGIN;
+        let top = (pos.y - rect.top()) <= RESIZE_MARGIN;
+        let bottom = (rect.bottom() - pos.y) <= RESIZE_MARGIN;
+
+        let dir = match (left, right, top, bottom) {
+            (true, false, true, false) => {
+                Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+            }
+            (false, true, true, false) => {
+                Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+            }
+            (true, false, false, true) => {
+                Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+            }
+            (false, true, false, true) => {
+                Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+            }
+            (true, false, false, false) => {
+                Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+            }
+            (false, true, false, false) => {
+                Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+            }
+            (false, false, true, false) => {
+                Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+            }
+            (false, false, false, true) => {
+                Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+            }
+            _ => None,
+        };
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+            }
         }
     }
 }
 
 impl eframe::App for KivoApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.backdrop.is_translucent() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let c = theme::BG_WINDOW_SOLID;
+            [
+                c.r() as f32 / 255.0,
+                c.g() as f32 / 255.0,
+                c.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.window_effects_applied {
+            let report = window_fx::apply_native_window_effects();
+            if report.hwnd_found {
+                self.window_effects_applied = true;
+                self.backdrop = report.backdrop;
+            }
+        }
+
+        self.handle_frameless_resize(ui.ctx());
         self.poll_scan_events(ui.ctx());
         self.handle_shortcuts(ui.ctx());
         self.render_top_bar(ui);
@@ -928,122 +1286,160 @@ impl eframe::App for KivoApp {
     }
 }
 
-fn render_drive_row(ui: &mut Ui, drive: &DriveInfo, selected: bool) -> bool {
-    let row_size = Vec2::new(ui.available_width(), 58.0);
-    let (rect, response) = ui.allocate_exact_size(row_size, Sense::click());
-
-    let fill = if selected || response.hovered() {
-        theme::BG_ELEVATED
-    } else {
-        Color32::TRANSPARENT
-    };
-    let border = if selected {
-        Stroke::new(1.0, theme::BORDER_HAIRLINE)
-    } else {
-        Stroke::NONE
-    };
-
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        theme::CONTROL_CORNER_RADIUS,
-        fill,
-        border,
-        egui::StrokeKind::Inside,
+fn render_caption_buttons(ui: &mut Ui, cap_rect: Rect, is_maximized: bool) {
+    let w = cap_rect.width() / 3.0;
+    let min_rect = Rect::from_min_size(cap_rect.left_top(), vec2(w, cap_rect.height()));
+    let max_rect = Rect::from_min_size(
+        pos2(cap_rect.left() + w, cap_rect.top()),
+        vec2(w, cap_rect.height()),
+    );
+    let close_rect = Rect::from_min_size(
+        pos2(cap_rect.left() + w * 2.0, cap_rect.top()),
+        vec2(w, cap_rect.height()),
     );
 
-    if selected {
-        let indicator = egui::Rect::from_min_max(
-            rect.left_top() + Vec2::new(0.0, 10.0),
-            egui::pos2(rect.left() + 2.5, rect.bottom() - 10.0),
-        );
-        painter.rect_filled(indicator, theme::BAR_CORNER_RADIUS, theme::ACCENT);
+    let min_resp = ui.interact(min_rect, Id::unique("cap_min"), Sense::click());
+    let max_resp = ui.interact(max_rect, Id::unique("cap_max"), Sense::click());
+    let close_resp = ui.interact(close_rect, Id::unique("cap_close"), Sense::click());
+
+    let p = ui.painter();
+    if min_resp.hovered() {
+        p.rect_filled(min_rect, CornerRadius::ZERO, theme::BG_HOVER);
+    }
+    if max_resp.hovered() {
+        p.rect_filled(max_rect, CornerRadius::ZERO, theme::BG_HOVER);
+    }
+    if close_resp.hovered() {
+        p.rect_filled(close_rect, CornerRadius::ZERO, theme::WIN_CLOSE_HOVER);
     }
 
-    let pad_x = 12.0;
-    let pct = (drive.usage_ratio * 100.0).round() as u32;
-
-    painter.text(
-        egui::pos2(rect.left() + pad_x, rect.top() + 14.0),
-        Align2::LEFT_CENTER,
-        &drive.root,
-        FontId::monospace(13.0),
-        theme::TEXT_PRIMARY,
-    );
-    painter.text(
-        egui::pos2(rect.right() - pad_x, rect.top() + 14.0),
-        Align2::RIGHT_CENTER,
-        format!("{pct}%"),
-        FontId::monospace(11.5),
-        theme::TEXT_SECONDARY,
+    icons::draw_win_min(p, min_rect.center(), theme::TEXT_SECONDARY);
+    if is_maximized {
+        icons::draw_win_restore(p, max_rect.center(), theme::TEXT_SECONDARY);
+    } else {
+        icons::draw_win_max(p, max_rect.center(), theme::TEXT_SECONDARY);
+    }
+    icons::draw_win_close(
+        p,
+        close_rect.center(),
+        if close_resp.hovered() {
+            Color32::WHITE
+        } else {
+            theme::TEXT_SECONDARY
+        },
     );
 
-    let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + pad_x, rect.top() + 28.0),
-        egui::pos2(rect.right() - pad_x, rect.top() + 31.0),
-    );
-    draw_capacity_bar(painter, bar_rect, drive.usage_ratio);
-
-    let capacity_label = format!(
-        "{} / {}",
-        format_bytes(drive.used_bytes),
-        format_bytes(drive.total_bytes)
-    );
-    painter.text(
-        egui::pos2(rect.left() + pad_x, rect.top() + 45.0),
-        Align2::LEFT_CENTER,
-        capacity_label,
-        FontId::proportional(11.5),
-        theme::TEXT_SECONDARY,
-    );
-
-    response.clicked()
+    if min_resp.clicked() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+    if max_resp.clicked() {
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+    }
+    if close_resp.clicked() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+    }
 }
 
-fn render_view_nav_item(
+fn render_toolbar_button(
     ui: &mut Ui,
+    rect: Rect,
+    id: Id,
     label: &str,
-    badge: &str,
-    active: bool,
     enabled: bool,
+    accent: bool,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
 ) -> bool {
-    let size = Vec2::new(ui.available_width(), 30.0);
-    let sense = if enabled {
-        Sense::click()
+    let resp = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let fill = if accent && enabled {
+        if resp.hovered() {
+            Color32::from_rgb(0x5B, 0xA4, 0xFF)
+        } else {
+            theme::ACCENT
+        }
+    } else if enabled && resp.hovered() {
+        theme::BG_HOVER
     } else {
-        Sense::hover()
+        theme::BG_RECESSED
     };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let stroke = if accent && enabled {
+        Stroke::new(1.0, theme::ACCENT)
+    } else {
+        theme::recessed_stroke()
+    };
+    let fg = if !enabled {
+        theme::TEXT_DISABLED
+    } else if accent {
+        Color32::WHITE
+    } else {
+        theme::TEXT_PRIMARY
+    };
 
-    let is_active = active && enabled;
-    let fill = if is_active || (enabled && resp.hovered()) {
-        theme::BG_ELEVATED
-    } else {
-        Color32::TRANSPARENT
-    };
-    let border = if is_active {
-        theme::hairline_stroke()
-    } else {
-        Stroke::NONE
-    };
-
-    let painter = ui.painter();
-    painter.rect(
+    let p = ui.painter();
+    p.rect(
         rect,
         theme::CONTROL_CORNER_RADIUS,
         fill,
-        border,
-        egui::StrokeKind::Inside,
+        stroke,
+        StrokeKind::Inside,
     );
+    draw_icon(p, pos2(rect.left() + 13.0, rect.center().y), fg);
+    p.text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        fg,
+    );
+    enabled && resp.clicked()
+}
+
+fn render_sidebar_view_item(
+    ui: &mut Ui,
+    view: ActiveView,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    collapsed: bool,
+) -> bool {
+    let size = vec2(ui.available_width(), 28.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let is_active = active && enabled;
+    let p = ui.painter();
 
     if is_active {
-        let indicator = egui::Rect::from_min_max(
-            rect.left_top() + Vec2::new(0.0, 7.0),
-            egui::pos2(rect.left() + 2.5, rect.bottom() - 7.0),
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_SELECTED);
+        let bar = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + 6.0),
+            pos2(rect.left() + 2.0, rect.bottom() - 6.0),
         );
-        painter.rect_filled(indicator, theme::BAR_CORNER_RADIUS, theme::ACCENT);
+        p.rect_filled(bar, theme::BAR_CORNER_RADIUS, theme::ACCENT);
+    } else if enabled && resp.hovered() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
     }
 
+    let icon_color = if !enabled {
+        theme::TEXT_DISABLED
+    } else if is_active {
+        theme::ACCENT_TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    };
     let text_color = if !enabled {
         theme::TEXT_DISABLED
     } else if is_active {
@@ -1052,418 +1448,616 @@ fn render_view_nav_item(
         theme::TEXT_SECONDARY
     };
 
-    painter.text(
-        egui::pos2(rect.left() + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        text_color,
-    );
+    let icon_center = if collapsed {
+        rect.center()
+    } else {
+        pos2(rect.left() + 15.0, rect.center().y)
+    };
+    match view {
+        ActiveView::Explorer => icons::draw_explorer(p, icon_center, 12.5, icon_color),
+        ActiveView::Treemap => icons::draw_treemap(p, icon_center, 12.5, icon_color),
+        ActiveView::LargestFiles => icons::draw_largest(p, icon_center, 12.5, icon_color),
+        ActiveView::Search => icons::draw_search(p, icon_center, 12.5, icon_color),
+    }
 
-    if !badge.is_empty() {
-        painter.text(
-            egui::pos2(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            badge,
-            FontId::monospace(10.0),
-            theme::TEXT_DISABLED,
+    if collapsed {
+        resp.clone().on_hover_text(label);
+    } else {
+        p.text(
+            pos2(rect.left() + 30.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            text_color,
         );
     }
 
     enabled && resp.clicked()
 }
 
-fn render_idle_card(ui: &mut Ui, drive: Option<&DriveInfo>, notice: Option<&str>) {
-    let avail = ui.available_size();
-    ui.vertical_centered(|ui| {
-        let top_pad = (avail.y * 0.22).max(16.0);
-        ui.add_space(top_pad);
+fn render_sidebar_drive_item(
+    ui: &mut Ui,
+    drive: &DriveInfo,
+    selected: bool,
+    collapsed: bool,
+) -> (bool, bool) {
+    let height = if collapsed { 32.0 } else { 40.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let p = ui.painter();
 
-        let card_width = 480.0_f32.min(avail.x);
-        ui.allocate_ui_with_layout(
-            Vec2::new(card_width, 0.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(theme::hairline_stroke())
-                    .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(card_width - 48.0);
-
-                        if let Some(drive) = drive {
-                            let pct = drive.usage_ratio * 100.0;
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&drive.root)
-                                        .font(FontId::monospace(24.0))
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{pct:.1}% used"))
-                                            .font(FontId::monospace(12.5))
-                                            .color(theme::ACCENT),
-                                    );
-                                });
-                            });
-
-                            ui.add_space(12.0);
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 4.0),
-                                Sense::hover(),
-                            );
-                            draw_capacity_bar(ui.painter(), bar_rect, drive.usage_ratio);
-                            ui.add_space(16.0);
-
-                            ui.columns(3, |cols| {
-                                render_metric(
-                                    &mut cols[0],
-                                    "TOTAL",
-                                    &format_bytes(drive.total_bytes),
-                                );
-                                render_metric(
-                                    &mut cols[1],
-                                    "USED",
-                                    &format_bytes(drive.used_bytes),
-                                );
-                                render_metric(
-                                    &mut cols[2],
-                                    "FREE",
-                                    &format_bytes(drive.free_bytes),
-                                );
-                            });
-
-                            ui.add_space(18.0);
-                            draw_horizontal_divider(ui);
-                            ui.add_space(14.0);
-
-                            let message = notice.unwrap_or(
-                                "Click Scan to analyze this drive, or Open Folder… to pick any path.",
-                            );
-                            ui.label(
-                                RichText::new(message)
-                                    .size(13.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("No Drive Selected")
-                                    .heading()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(8.0);
-                            let msg = notice.unwrap_or(
-                                "Select a drive or click Open Folder… to scan storage.",
-                            );
-                            ui.label(RichText::new(msg).size(13.5).color(theme::TEXT_SECONDARY));
-                        }
-                    });
-            },
+    if selected {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_SELECTED);
+        let bar = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + 7.0),
+            pos2(rect.left() + 2.0, rect.bottom() - 7.0),
         );
-    });
-}
+        p.rect_filled(bar, theme::BAR_CORNER_RADIUS, theme::ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(rect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
+    }
 
-fn render_scanning_state(ui: &mut Ui, active: &ActiveScan, elapsed: Duration) -> bool {
-    let mut cancel_clicked = false;
-    let avail = ui.available_size();
+    let pct = (drive.usage_ratio * 100.0).round() as u32;
+    let icon_color = if selected {
+        theme::ACCENT_TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    };
 
-    ui.vertical_centered(|ui| {
-        let top_pad = (avail.y * 0.20).max(16.0);
-        ui.add_space(top_pad);
-
-        let card_width = 560.0_f32.min(avail.x);
-        ui.allocate_ui_with_layout(
-            Vec2::new(card_width, 0.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(theme::hairline_stroke())
-                    .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(card_width - 48.0);
-
-                        ui.horizontal(|ui| {
-                            let label = if active.cancelling {
-                                "Cancelling…"
-                            } else {
-                                "Scanning"
-                            };
-                            ui.label(
-                                RichText::new(label)
-                                    .size(17.0)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format_duration(elapsed))
-                                        .font(FontId::monospace(12.5))
-                                        .color(theme::ACCENT),
-                                );
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(truncate_middle(&active.root_path.to_string_lossy(), 64))
-                                .font(FontId::monospace(12.5))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-
-                        ui.add_space(16.0);
-
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 3.0),
-                            Sense::hover(),
-                        );
-                        let painter = ui.painter();
-                        painter.rect_filled(
-                            bar_rect,
-                            theme::BAR_CORNER_RADIUS,
-                            theme::BORDER_HAIRLINE,
-                        );
-                        let t = (elapsed.as_secs_f32() * 0.65).fract();
-                        let seg_w = bar_rect.width() * 0.28;
-                        let start_x = bar_rect.left() + (bar_rect.width() + seg_w) * t - seg_w;
-                        let seg_left = start_x.max(bar_rect.left());
-                        let seg_right = (start_x + seg_w).min(bar_rect.right());
-                        if seg_right > seg_left {
-                            painter.rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(seg_left, bar_rect.top()),
-                                    egui::pos2(seg_right, bar_rect.bottom()),
-                                ),
-                                theme::BAR_CORNER_RADIUS,
-                                theme::ACCENT,
-                            );
-                        }
-
-                        ui.add_space(18.0);
-
-                        ui.columns(4, |cols| {
-                            render_metric(&mut cols[0], "FILES", &format_count(active.files));
-                            render_metric(&mut cols[1], "FOLDERS", &format_count(active.dirs));
-                            render_metric(&mut cols[2], "SCANNED", &format_bytes(active.bytes));
-                            render_metric(&mut cols[3], "ERRORS", &format_count(active.errors));
-                        });
-
-                        ui.add_space(16.0);
-                        draw_horizontal_divider(ui);
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            RichText::new(truncate_middle(&active.current_path, 66))
-                                .font(FontId::monospace(11.5))
-                                .color(theme::TEXT_DISABLED),
-                        );
-
-                        ui.add_space(16.0);
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn = egui::Button::new(RichText::new("Cancel").color(
-                                if active.cancelling {
-                                    theme::TEXT_DISABLED
-                                } else {
-                                    theme::TEXT_PRIMARY
-                                },
-                            ))
-                            .fill(theme::BG_ELEVATED)
-                            .stroke(theme::hairline_stroke())
-                            .corner_radius(theme::CONTROL_CORNER_RADIUS)
-                            .min_size(Vec2::new(82.0, 28.0));
-
-                            if ui.add_enabled(!active.cancelling, btn).clicked() {
-                                cancel_clicked = true;
-                            }
-                        });
-                    });
-            },
+    if collapsed {
+        icons::draw_drive(p, rect.center(), 13.0, icon_color);
+        resp.clone().on_hover_text(format!(
+            "{}  ({pct}% used · {} free)",
+            drive.root,
+            format_bytes(drive.free_bytes)
+        ));
+    } else {
+        icons::draw_drive(
+            p,
+            pos2(rect.left() + 15.0, rect.top() + 14.0),
+            12.5,
+            icon_color,
         );
-    });
+        p.text(
+            pos2(rect.left() + 30.0, rect.top() + 14.0),
+            Align2::LEFT_CENTER,
+            &drive.root,
+            FontId::monospace(12.0),
+            theme::TEXT_PRIMARY,
+        );
+        p.text(
+            pos2(rect.right() - 10.0, rect.top() + 14.0),
+            Align2::RIGHT_CENTER,
+            format!("{pct}%"),
+            FontId::monospace(11.0),
+            theme::TEXT_SECONDARY,
+        );
 
-    cancel_clicked
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.left() + 30.0, rect.top() + 28.0),
+            pos2(rect.right() - 10.0, rect.top() + 30.0),
+        );
+        draw_capacity_bar(p, bar_rect, drive.usage_ratio);
+    }
+
+    (resp.clicked(), resp.double_clicked())
 }
 
-fn render_summary_header(ui: &mut Ui, tree: &ScanTree) {
-    let root = tree.root();
-    let total_size = root.map_or(0, |r| r.total_size);
-    let file_count = root.map_or(0, |r| r.file_count);
-    let dir_count = root.map_or(0, |r| r.dir_count);
-
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .inner_margin(Margin::symmetric(20, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(truncate_middle(&tree.root_path.to_string_lossy(), 72))
-                        .font(FontId::monospace(14.5))
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_duration(tree.elapsed))
-                            .font(FontId::monospace(12.0))
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
-
-            ui.add_space(10.0);
-
-            let stat_cols = if tree.access_denied > 0 { 4 } else { 3 };
-            ui.columns(stat_cols, |cols| {
-                render_metric(&mut cols[0], "TOTAL SCANNED", &format_bytes(total_size));
-                render_metric(&mut cols[1], "FILES", &format_count(file_count));
-                render_metric(&mut cols[2], "FOLDERS", &format_count(dir_count));
-                if tree.access_denied > 0 {
-                    render_metric(
-                        &mut cols[3],
-                        "ACCESS DENIED",
-                        &format_count(tree.access_denied),
-                    );
-                }
-            });
-        });
-}
-
-fn render_breadcrumb_bar(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
+/// Clean Arke / Windows Explorer "This PC" launch state — compact drive grid, zero giant cards.
+fn render_this_pc_view(
+    ui: &mut Ui,
+    drives: &[DriveInfo],
+    selected_drive: Option<&str>,
+    notice: Option<&str>,
+) -> Option<PendingAction> {
     let mut action = None;
-    let tree = &session.tree;
-    let at_root = session.current_dir == tree.root_id;
 
     ui.horizontal(|ui| {
-        let up_btn = egui::Button::new(RichText::new("↑ Up").size(11.5).color(if at_root {
-            theme::TEXT_DISABLED
-        } else {
-            theme::TEXT_PRIMARY
-        }))
-        .fill(if at_root {
-            theme::BG_SURFACE
-        } else {
-            theme::BG_ELEVATED
-        })
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .min_size(Vec2::new(50.0, 24.0));
-
-        if ui.add_enabled(!at_root, up_btn).clicked() {
-            action = Some(PendingAction::NavigateUp);
+        ui.label(
+            RichText::new("DEVICES AND DRIVES")
+                .size(10.5)
+                .strong()
+                .color(theme::TEXT_DISABLED),
+        );
+        if let Some(msg) = notice {
+            ui.add_space(10.0);
+            ui.label(RichText::new(msg).size(11.5).color(theme::TEXT_SECONDARY));
         }
-
-        ui.add_space(4.0);
-
-        let chain = tree.ancestors(session.current_dir);
-        ScrollArea::horizontal()
-            .id_salt("breadcrumb_scroll")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (idx, &ancestor_id) in chain.iter().enumerate() {
-                        if idx > 0 {
-                            ui.label(RichText::new("›").size(12.5).color(theme::TEXT_DISABLED));
-                        }
-                        let Some(node) = tree.node(ancestor_id) else {
-                            continue;
-                        };
-                        let is_current = ancestor_id == session.current_dir;
-                        let label = RichText::new(&node.name)
-                            .font(FontId::monospace(12.0))
-                            .color(if is_current {
-                                theme::TEXT_PRIMARY
-                            } else {
-                                theme::TEXT_SECONDARY
-                            });
-                        let crumb = ui.add(
-                            egui::Button::new(label)
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(theme::CONTROL_CORNER_RADIUS),
-                        );
-                        if crumb.clicked() && !is_current {
-                            action = Some(PendingAction::NavigateDir(ancestor_id));
-                        }
-                    }
-                });
-            });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let ref_resp = ui.add(
+                egui::Button::new(
+                    RichText::new("Refresh")
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(theme::CONTROL_CORNER_RADIUS),
+            );
+            if ref_resp.clicked() {
+                action = Some(PendingAction::RefreshDrives);
+            }
+        });
     });
+
+    ui.add_space(8.0);
+
+    if drives.is_empty() {
+        ui.label(
+            RichText::new("No accessible drives detected.")
+                .size(12.5)
+                .color(theme::TEXT_DISABLED),
+        );
+        return action;
+    }
+
+    let avail_w = ui.available_width();
+    let cols = if avail_w >= 820.0 {
+        3
+    } else if avail_w >= 520.0 {
+        2
+    } else {
+        1
+    };
+    let gap = 10.0;
+    let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+    let tile_h = 74.0;
+
+    for row in drives.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for drive in row {
+                let is_selected = selected_drive == Some(drive.root.as_str());
+                let (rect, resp) = ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
+                let hovered = resp.hovered();
+                let p = ui.painter();
+
+                let fill = if is_selected {
+                    theme::BG_SELECTED
+                } else if hovered {
+                    theme::BG_HOVER
+                } else {
+                    theme::BG_RECESSED
+                };
+                p.rect(
+                    rect,
+                    theme::CONTROL_CORNER_RADIUS,
+                    fill,
+                    theme::hairline_stroke(),
+                    StrokeKind::Inside,
+                );
+                if is_selected {
+                    let bar = Rect::from_min_max(
+                        pos2(rect.left(), rect.top() + 10.0),
+                        pos2(rect.left() + 2.0, rect.bottom() - 10.0),
+                    );
+                    p.rect_filled(bar, theme::BAR_CORNER_RADIUS, theme::ACCENT);
+                }
+
+                icons::draw_drive(
+                    p,
+                    pos2(rect.left() + 22.0, rect.top() + 24.0),
+                    15.5,
+                    if is_selected {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                );
+                p.text(
+                    pos2(rect.left() + 38.0, rect.top() + 23.0),
+                    Align2::LEFT_CENTER,
+                    &drive.root,
+                    FontId::monospace(13.0),
+                    theme::TEXT_PRIMARY,
+                );
+
+                let pct = drive.usage_ratio * 100.0;
+                p.text(
+                    pos2(rect.right() - 14.0, rect.top() + 23.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{pct:.1}%"),
+                    FontId::monospace(11.5),
+                    if hovered || is_selected {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                );
+
+                let bar_rect = Rect::from_min_max(
+                    pos2(rect.left() + 38.0, rect.top() + 40.0),
+                    pos2(rect.right() - 14.0, rect.top() + 42.0),
+                );
+                draw_capacity_bar(p, bar_rect, drive.usage_ratio);
+
+                p.text(
+                    pos2(rect.left() + 38.0, rect.top() + 56.0),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{} / {}",
+                        format_bytes(drive.used_bytes),
+                        format_bytes(drive.total_bytes)
+                    ),
+                    FontId::monospace(11.0),
+                    theme::TEXT_SECONDARY,
+                );
+                p.text(
+                    pos2(rect.right() - 14.0, rect.top() + 56.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{} free", format_bytes(drive.free_bytes)),
+                    FontId::monospace(11.0),
+                    theme::TEXT_DISABLED,
+                );
+
+                if resp.double_clicked() {
+                    action = Some(PendingAction::StartScan(PathBuf::from(&drive.root)));
+                } else if resp.clicked() {
+                    action = Some(PendingAction::SelectDrive(drive.root.clone()));
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
 
     action
 }
 
-fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<PendingAction> {
-    let mut action = render_breadcrumb_bar(ui, session);
-    ui.add_space(8.0);
+fn render_scanning_view(ui: &mut Ui, active: &ActiveScan, elapsed: Duration) -> bool {
+    let mut cancel_clicked = false;
+    ui.add_space(16.0);
+    Frame::new()
+        .fill(theme::BG_RECESSED)
+        .stroke(theme::hairline_stroke())
+        .corner_radius(theme::CONTROL_CORNER_RADIUS)
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(560.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if active.cancelling {
+                        "Cancelling scan…"
+                    } else {
+                        "Scanning"
+                    })
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(truncate_middle(&active.root_path.to_string_lossy(), 48))
+                        .font(FontId::monospace(12.0))
+                        .color(theme::ACCENT_TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format_duration(elapsed))
+                            .font(FontId::monospace(11.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(bar_rect, theme::BAR_CORNER_RADIUS, theme::BAR_TRACK);
+            let t = (elapsed.as_secs_f32() * 0.7).fract();
+            let seg_w = bar_rect.width() * 0.28;
+            let start_x = bar_rect.left() + (bar_rect.width() + seg_w) * t - seg_w;
+            let sl = start_x.max(bar_rect.left());
+            let sr = (start_x + seg_w).min(bar_rect.right());
+            if sr > sl {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(sl, bar_rect.top()), pos2(sr, bar_rect.bottom())),
+                    theme::BAR_CORNER_RADIUS,
+                    theme::ACCENT,
+                );
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} files  ·  {} dirs  ·  {}  ·  {} errors",
+                        format_count(active.files),
+                        format_count(active.dirs),
+                        format_bytes(active.bytes),
+                        format_count(active.errors)
+                    ))
+                    .font(FontId::monospace(11.5))
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn = ui.add_enabled(
+                        !active.cancelling,
+                        egui::Button::new(RichText::new("Cancel").size(12.0))
+                            .corner_radius(theme::CONTROL_CORNER_RADIUS),
+                    );
+                    if btn.clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(truncate_middle(&active.current_path, 72))
+                    .font(FontId::monospace(11.0))
+                    .color(theme::TEXT_DISABLED),
+            );
+        });
+    cancel_clicked
+}
 
+fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
+    let mut action = None;
+    let tree = &session.tree;
+    let parent_total = tree.node(session.current_dir).map_or(0, |n| n.total_size);
+
+    let header_size = vec2(ui.available_width(), 26.0);
+    let (hrect, _) = ui.allocate_exact_size(header_size, Sense::hover());
+    let cols = TableCols::from_rect(hrect);
+    if let Some(col) = render_sort_headers(ui, hrect, &cols, session) {
+        action = Some(PendingAction::ToggleSort(col));
+    }
+
+    if session.cached_children.is_empty() {
+        ui.add_space(20.0);
+        ui.label(
+            RichText::new("This folder is empty.")
+                .size(12.5)
+                .color(theme::TEXT_DISABLED),
+        );
+        return action;
+    }
+
+    let max_h = ui.available_height().max(120.0);
+    ScrollArea::vertical()
+        .id_salt(("explorer_scroll", session.current_dir))
+        .max_height(max_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for &child_id in &session.cached_children {
+                let Some(node) = tree.node(child_id) else {
+                    continue;
+                };
+                let share = if parent_total > 0 {
+                    (node.total_size as f64 / parent_total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let selected = session.selected_node == Some(child_id);
+                let (rrect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
+                let p = ui.painter();
+                let rcols = TableCols::from_rect(rrect);
+
+                if selected {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_SELECTED);
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(rrect.left(), rrect.top() + 6.0),
+                            pos2(rrect.left() + 2.0, rrect.bottom() - 6.0),
+                        ),
+                        theme::BAR_CORNER_RADIUS,
+                        theme::ACCENT,
+                    );
+                } else if resp.hovered() {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
+                }
+
+                let ic = pos2(rcols.icon_x, rrect.center().y);
+                if node.is_dir {
+                    icons::draw_folder(p, ic, 13.0, theme::ACCENT_SOFT);
+                } else {
+                    icons::draw_file(p, ic, 12.5, theme::TEXT_SECONDARY);
+                }
+
+                let max_name = ((rcols.items_right - rcols.name_x - 68.0) / 6.8).max(12.0) as usize;
+                p.text(
+                    pos2(rcols.name_x, rrect.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate_end(&node.name, max_name),
+                    FontId::proportional(12.5),
+                    theme::TEXT_PRIMARY,
+                );
+                p.text(
+                    pos2(rcols.items_right, rrect.center().y),
+                    Align2::RIGHT_CENTER,
+                    if node.is_dir {
+                        format_count(node.file_count)
+                    } else {
+                        "—".to_owned()
+                    },
+                    FontId::monospace(11.5),
+                    theme::TEXT_SECONDARY,
+                );
+                draw_capacity_bar(
+                    p,
+                    Rect::from_min_max(
+                        pos2(rcols.bar_left, rrect.center().y - 1.0),
+                        pos2(rcols.bar_right, rrect.center().y + 1.0),
+                    ),
+                    share,
+                );
+                p.text(
+                    pos2(rcols.share_right, rrect.center().y),
+                    Align2::RIGHT_CENTER,
+                    format!("{:.1}%", share * 100.0),
+                    FontId::monospace(11.5),
+                    theme::TEXT_SECONDARY,
+                );
+                p.text(
+                    pos2(rcols.size_right, rrect.center().y),
+                    Align2::RIGHT_CENTER,
+                    format_bytes(node.total_size),
+                    FontId::monospace(12.0),
+                    theme::TEXT_PRIMARY,
+                );
+
+                if resp.double_clicked() && node.is_dir {
+                    action = Some(PendingAction::NavigateDir(child_id));
+                } else if resp.clicked() {
+                    action = Some(PendingAction::SelectNode(child_id));
+                }
+
+                resp.context_menu(|ui| {
+                    let full_path = tree.full_path(child_id);
+                    if node.is_dir && ui.button("Open Folder").clicked() {
+                        action = Some(PendingAction::OpenFolder(full_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Reveal in Explorer").clicked() {
+                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        action = Some(PendingAction::CopyPath(full_path));
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+    action
+}
+
+fn render_sort_headers(
+    ui: &mut Ui,
+    hrect: Rect,
+    cols: &TableCols,
+    session: &ScanSession,
+) -> Option<SortColumn> {
+    let mut clicked = None;
+    let name_resp = ui.interact(
+        Rect::from_min_max(
+            pos2(cols.name_x - 4.0, hrect.top()),
+            pos2(cols.items_right - 72.0, hrect.bottom()),
+        ),
+        Id::unique("sort_name"),
+        Sense::click(),
+    );
+    let files_resp = ui.interact(
+        Rect::from_min_max(
+            pos2(cols.items_right - 64.0, hrect.top()),
+            pos2(cols.items_right + 4.0, hrect.bottom()),
+        ),
+        Id::unique("sort_files"),
+        Sense::click(),
+    );
+    let size_resp = ui.interact(
+        Rect::from_min_max(
+            pos2(cols.size_right - 76.0, hrect.top()),
+            pos2(hrect.right(), hrect.bottom()),
+        ),
+        Id::unique("sort_size"),
+        Sense::click(),
+    );
+
+    if name_resp.clicked() {
+        clicked = Some(SortColumn::Name);
+    } else if files_resp.clicked() {
+        clicked = Some(SortColumn::Files);
+    } else if size_resp.clicked() {
+        clicked = Some(SortColumn::Size);
+    }
+
+    let p = ui.painter();
+    let label_for = |col: SortColumn, base: &str| {
+        if session.sort_col == col {
+            format!("{base} {}", session.sort_dir.glyph())
+        } else {
+            base.to_owned()
+        }
+    };
+
+    p.text(
+        pos2(cols.name_x, hrect.center().y),
+        Align2::LEFT_CENTER,
+        label_for(SortColumn::Name, "NAME"),
+        FontId::proportional(10.5),
+        if name_resp.hovered() || session.sort_col == SortColumn::Name {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_DISABLED
+        },
+    );
+    p.text(
+        pos2(cols.items_right, hrect.center().y),
+        Align2::RIGHT_CENTER,
+        label_for(SortColumn::Files, "FILES"),
+        FontId::proportional(10.5),
+        if files_resp.hovered() || session.sort_col == SortColumn::Files {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_DISABLED
+        },
+    );
+    p.text(
+        pos2(cols.share_right, hrect.center().y),
+        Align2::RIGHT_CENTER,
+        "SHARE",
+        FontId::proportional(10.5),
+        theme::TEXT_DISABLED,
+    );
+    p.text(
+        pos2(cols.size_right, hrect.center().y),
+        Align2::RIGHT_CENTER,
+        label_for(SortColumn::Size, "SIZE"),
+        FontId::proportional(10.5),
+        if size_resp.hovered() || session.sort_col == SortColumn::Size {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_DISABLED
+        },
+    );
+    p.line_segment(
+        [hrect.left_bottom(), hrect.right_bottom()],
+        theme::hairline_stroke(),
+    );
+    clicked
+}
+
+fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<PendingAction> {
+    let mut action = None;
     let current_total = session
         .tree
         .node(session.current_dir)
         .map_or(0, |n| n.total_size);
 
-    let footer_height = 28.0;
-    let map_height = (ui.available_height() - footer_height - 8.0).max(160.0);
-    let map_width = ui.available_width().max(160.0);
-    let (map_rect, _) = ui.allocate_exact_size(Vec2::new(map_width, map_height), Sense::hover());
-
-    // Subtle matte hairline border around treemap container
-    let outer_rect = map_rect;
-    let inner_rect = map_rect.shrink(4.0);
+    let footer_h = 26.0;
+    let map_h = (ui.available_height() - footer_h - 6.0).max(160.0);
+    let (map_rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(160.0), map_h), Sense::hover());
 
     let tiles = session.treemap_cache.ensure_layout(
         &session.tree,
         session.scan_generation,
         session.current_dir,
-        inner_rect,
-    );
-
-    ui.painter().rect(
-        outer_rect,
-        theme::CONTROL_CORNER_RADIUS,
-        theme::BG_CANVAS,
-        theme::hairline_stroke(),
-        egui::StrokeKind::Inside,
+        map_rect,
     );
 
     if tiles.is_empty() {
         ui.painter().text(
-            inner_rect.center(),
+            map_rect.center(),
             Align2::CENTER_CENTER,
             "No non-empty items in this folder.",
-            FontId::proportional(13.0),
+            FontId::proportional(12.5),
             theme::TEXT_DISABLED,
         );
     } else {
-        let interaction = treemap::render_treemap(ui, inner_rect, tiles, session.selected_node);
+        let interaction = treemap::render_treemap(ui, map_rect, tiles, session.selected_node);
 
         if interaction.response.secondary_clicked() {
-            if let Some(idx) = interaction.hovered {
-                if let Some(tile) = tiles.get(idx) {
-                    session.treemap_context_node = tile.node_id;
-                    if let Some(id) = tile.node_id {
-                        session.selected_node = Some(id);
-                    }
-                }
-            } else {
-                session.treemap_context_node = None;
+            session.treemap_context_node = interaction
+                .hovered
+                .and_then(|i| tiles.get(i).and_then(|t| t.node_id));
+            if let Some(id) = session.treemap_context_node {
+                session.selected_node = Some(id);
             }
         }
-
         if let Some(idx) = interaction.double_clicked {
             if let Some(tile) = tiles.get(idx) {
                 if tile.is_dir {
-                    if let Some(dir_id) = tile.node_id {
-                        action = Some(PendingAction::NavigateDir(dir_id));
+                    if let Some(id) = tile.node_id {
+                        action = Some(PendingAction::NavigateDir(id));
                     }
                 }
             }
@@ -1482,30 +2076,21 @@ fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<Pending
                 } else {
                     0.0
                 };
-                let tip = if tile.is_other {
-                    format!(
-                        "{}\nSize: {}\nShare: {:.1}%",
-                        tile.label,
-                        format_bytes(tile.size),
-                        pct
-                    )
-                } else if tile.is_dir {
-                    format!(
-                        "{}\nSize: {}\nShare: {:.1}%\nFiles: {}\n\nDouble-click to zoom · Right-click for actions",
-                        tile.label,
-                        format_bytes(tile.size),
-                        pct,
-                        format_count(tile.file_count)
-                    )
-                } else {
-                    format!(
-                        "{}\nSize: {}\nShare: {:.1}%\n\nRight-click for actions",
-                        tile.label,
-                        format_bytes(tile.size),
-                        pct
-                    )
-                };
-                interaction.response.clone().on_hover_text(tip);
+                interaction.response.clone().on_hover_ui(|ui| {
+                    ui.label(RichText::new(&tile.label).strong().size(12.5));
+                    ui.label(
+                        RichText::new(format!("{}  ·  {pct:.1}%", format_bytes(tile.size)))
+                            .font(FontId::monospace(11.5))
+                            .color(theme::ACCENT_TEXT),
+                    );
+                    if tile.is_dir {
+                        ui.label(
+                            RichText::new(format!("{} files", format_count(tile.file_count)))
+                                .font(FontId::monospace(11.0))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                });
             }
         }
 
@@ -1535,659 +2120,300 @@ fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<Pending
         }
     }
 
-    // Compact footer showing selected item summary
     ui.add_space(6.0);
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .inner_margin(Margin::symmetric(12, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if let Some(sel_id) = session.selected_node {
-                    if let Some(node) = session.tree.node(sel_id) {
-                        let share = if current_total > 0 {
-                            (node.total_size as f64 / current_total as f64) * 100.0
-                        } else {
-                            0.0
-                        };
-                        ui.label(
-                            RichText::new(if node.is_dir { "DIR" } else { "FILE" })
-                                .font(FontId::monospace(10.0))
-                                .color(if node.is_dir {
-                                    theme::ACCENT
-                                } else {
-                                    theme::TEXT_DISABLED
-                                }),
-                        );
-                        ui.label(
-                            RichText::new(truncate_end(&node.name, 56))
-                                .size(12.0)
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {:.1}% of folder",
-                                    format_bytes(node.total_size),
-                                    share
-                                ))
-                                .font(FontId::monospace(11.5))
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                        });
-                        return;
-                    }
-                }
-                ui.label(
-                    RichText::new(
-                        "Double-click a folder to zoom in · Right-click any tile for actions",
-                    )
-                    .size(11.5)
-                    .color(theme::TEXT_DISABLED),
-                );
-            });
-        });
-
-    action
-}
-
-fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
-    let mut action: Option<PendingAction> = render_breadcrumb_bar(ui, session);
-    let tree = &session.tree;
-    let current_node = tree.node(session.current_dir);
-    let parent_total = current_node.map_or(0, |n| n.total_size);
-
-    ui.add_space(8.0);
-
-    // Table surface
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .inner_margin(Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            let header_size = Vec2::new(ui.available_width(), 32.0);
-            let (hrect, _) = ui.allocate_exact_size(header_size, Sense::hover());
-            let cols = TableCols::from_rect(hrect);
-
-            if let Some(col) = render_sort_headers(ui, hrect, &cols, session) {
-                action = Some(PendingAction::ToggleSort(col));
-            }
-
-            if session.cached_children.is_empty() {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("This folder is empty.")
-                            .size(13.0)
-                            .color(theme::TEXT_DISABLED),
-                    );
-                });
-                ui.add_space(28.0);
-                return;
-            }
-
-            let max_height = ui.available_height().max(120.0);
-            ScrollArea::vertical()
-                .id_salt(("explorer_scroll", session.current_dir))
-                .max_height(max_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let count = session.cached_children.len();
-                    for (idx, &child_id) in session.cached_children.iter().enumerate() {
-                        let Some(node) = tree.node(child_id) else {
-                            continue;
-                        };
-                        let share = if parent_total > 0 {
-                            (node.total_size as f64 / parent_total as f64).clamp(0.0, 1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        let selected = session.selected_node == Some(child_id);
-                        let row_act = render_explorer_row(
-                            ui,
-                            tree,
-                            child_id,
-                            node,
-                            share,
-                            selected,
-                            idx + 1 < count,
-                        );
-                        if row_act.is_some() {
-                            action = row_act;
-                        }
-                    }
-                });
-        });
-
-    action
-}
-
-fn render_sort_headers(
-    ui: &mut Ui,
-    hrect: egui::Rect,
-    cols: &TableCols,
-    session: &ScanSession,
-) -> Option<SortColumn> {
-    let mut clicked_col = None;
-
-    let name_rect = egui::Rect::from_min_max(
-        egui::pos2(cols.name_x - 4.0, hrect.top()),
-        egui::pos2(cols.items_right - 72.0, hrect.bottom()),
-    );
-    let files_rect = egui::Rect::from_min_max(
-        egui::pos2(cols.items_right - 68.0, hrect.top()),
-        egui::pos2(cols.items_right + 4.0, hrect.bottom()),
-    );
-    let size_rect = egui::Rect::from_min_max(
-        egui::pos2(cols.size_right - 84.0, hrect.top()),
-        egui::pos2(hrect.right() - 8.0, hrect.bottom()),
-    );
-
-    let name_resp = ui.interact(name_rect, Id::unique("sort_name"), Sense::click());
-    let files_resp = ui.interact(files_rect, Id::unique("sort_files"), Sense::click());
-    let size_resp = ui.interact(size_rect, Id::unique("sort_size"), Sense::click());
-
-    if name_resp.clicked() {
-        clicked_col = Some(SortColumn::Name);
-    } else if files_resp.clicked() {
-        clicked_col = Some(SortColumn::Files);
-    } else if size_resp.clicked() {
-        clicked_col = Some(SortColumn::Size);
-    }
-
-    let hp = ui.painter();
-
-    let name_label = if session.sort_col == SortColumn::Name {
-        format!("NAME {}", session.sort_dir.glyph())
-    } else {
-        "NAME".to_owned()
-    };
-    let files_label = if session.sort_col == SortColumn::Files {
-        format!("FILES {}", session.sort_dir.glyph())
-    } else {
-        "FILES".to_owned()
-    };
-    let size_label = if session.sort_col == SortColumn::Size {
-        format!("SIZE {}", session.sort_dir.glyph())
-    } else {
-        "SIZE".to_owned()
-    };
-
-    hp.text(
-        egui::pos2(cols.name_x, hrect.center().y),
-        Align2::LEFT_CENTER,
-        name_label,
-        FontId::proportional(10.5),
-        if name_resp.hovered() || session.sort_col == SortColumn::Name {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        },
-    );
-    hp.text(
-        egui::pos2(cols.items_right, hrect.center().y),
-        Align2::RIGHT_CENTER,
-        files_label,
-        FontId::proportional(10.5),
-        if files_resp.hovered() || session.sort_col == SortColumn::Files {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        },
-    );
-    hp.text(
-        egui::pos2(cols.share_right, hrect.center().y),
-        Align2::RIGHT_CENTER,
-        "SHARE",
-        FontId::proportional(10.5),
-        theme::TEXT_SECONDARY,
-    );
-    hp.text(
-        egui::pos2(cols.size_right, hrect.center().y),
-        Align2::RIGHT_CENTER,
-        size_label,
-        FontId::proportional(10.5),
-        if size_resp.hovered() || session.sort_col == SortColumn::Size {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        },
-    );
-    hp.line_segment(
-        [hrect.left_bottom(), hrect.right_bottom()],
+    let (foot_rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), footer_h), Sense::hover());
+    ui.painter().rect(
+        foot_rect,
+        theme::CONTROL_CORNER_RADIUS,
+        theme::BG_RECESSED,
         theme::hairline_stroke(),
+        StrokeKind::Inside,
     );
-
-    clicked_col
-}
-
-fn render_explorer_row(
-    ui: &mut Ui,
-    tree: &ScanTree,
-    child_id: NodeId,
-    node: &crate::model::Node,
-    share: f32,
-    selected: bool,
-    draw_divider: bool,
-) -> Option<PendingAction> {
-    let mut action = None;
-    let row_size = Vec2::new(ui.available_width(), 38.0);
-    let (rrect, resp) = ui.allocate_exact_size(row_size, Sense::click());
-    let painter = ui.painter();
-    let cols = TableCols::from_rect(rrect);
-
-    if selected || resp.hovered() {
-        painter.rect_filled(rrect, egui::CornerRadius::ZERO, theme::BG_ELEVATED);
+    if let Some(sel_id) = session.selected_node {
+        if let Some(node) = session.tree.node(sel_id) {
+            let share = if current_total > 0 {
+                (node.total_size as f64 / current_total as f64) * 100.0
+            } else {
+                0.0
+            };
+            let ic = pos2(foot_rect.left() + 16.0, foot_rect.center().y);
+            if node.is_dir {
+                icons::draw_folder(ui.painter(), ic, 12.0, theme::ACCENT_SOFT);
+            } else {
+                icons::draw_file(ui.painter(), ic, 12.0, theme::TEXT_SECONDARY);
+            }
+            ui.painter().text(
+                pos2(foot_rect.left() + 30.0, foot_rect.center().y),
+                Align2::LEFT_CENTER,
+                truncate_end(&node.name, 56),
+                FontId::proportional(12.0),
+                theme::TEXT_PRIMARY,
+            );
+            ui.painter().text(
+                pos2(foot_rect.right() - 12.0, foot_rect.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{} · {share:.1}%", format_bytes(node.total_size)),
+                FontId::monospace(11.5),
+                theme::TEXT_SECONDARY,
+            );
+            return action;
+        }
     }
-    if selected {
-        let bar = egui::Rect::from_min_max(
-            rrect.left_top() + Vec2::new(0.0, 6.0),
-            egui::pos2(rrect.left() + 2.5, rrect.bottom() - 6.0),
-        );
-        painter.rect_filled(bar, theme::BAR_CORNER_RADIUS, theme::ACCENT);
-    }
-
-    let tag = if node.is_dir { "DIR" } else { "FILE" };
-    let tag_color = if node.is_dir {
-        theme::ACCENT
-    } else {
-        theme::TEXT_DISABLED
-    };
-    painter.text(
-        egui::pos2(cols.tag_x, rrect.center().y),
+    ui.painter().text(
+        pos2(foot_rect.left() + 12.0, foot_rect.center().y),
         Align2::LEFT_CENTER,
-        tag,
-        FontId::monospace(10.0),
-        tag_color,
+        "Double-click folder to zoom · Right-click tile for actions",
+        FontId::proportional(11.5),
+        theme::TEXT_DISABLED,
     );
-
-    let max_name_chars = ((cols.items_right - cols.name_x - 80.0) / 7.2).max(12.0) as usize;
-    painter.text(
-        egui::pos2(cols.name_x, rrect.center().y),
-        Align2::LEFT_CENTER,
-        truncate_end(&node.name, max_name_chars),
-        FontId::proportional(13.0),
-        theme::TEXT_PRIMARY,
-    );
-
-    let items_label = if node.is_dir {
-        format_count(node.file_count)
-    } else {
-        "—".to_owned()
-    };
-    painter.text(
-        egui::pos2(cols.items_right, rrect.center().y),
-        Align2::RIGHT_CENTER,
-        items_label,
-        FontId::monospace(11.5),
-        theme::TEXT_SECONDARY,
-    );
-
-    let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(cols.bar_left, rrect.center().y - 1.5),
-        egui::pos2(cols.bar_right, rrect.center().y + 1.5),
-    );
-    draw_capacity_bar(painter, bar_rect, share);
-
-    painter.text(
-        egui::pos2(cols.share_right, rrect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("{:.1}%", share * 100.0),
-        FontId::monospace(11.5),
-        theme::TEXT_SECONDARY,
-    );
-
-    painter.text(
-        egui::pos2(cols.size_right, rrect.center().y),
-        Align2::RIGHT_CENTER,
-        format_bytes(node.total_size),
-        FontId::monospace(12.0),
-        theme::TEXT_PRIMARY,
-    );
-
-    if draw_divider {
-        painter.line_segment(
-            [rrect.left_bottom(), rrect.right_bottom()],
-            theme::hairline_stroke(),
-        );
-    }
-
-    if resp.double_clicked() && node.is_dir {
-        action = Some(PendingAction::NavigateDir(child_id));
-    } else if resp.clicked() {
-        action = Some(PendingAction::SelectNode(child_id));
-    }
-
-    resp.context_menu(|ui| {
-        let full_path = tree.full_path(child_id);
-        if node.is_dir && ui.button("Open Folder").clicked() {
-            action = Some(PendingAction::OpenFolder(full_path.clone()));
-            ui.close();
-        }
-        if ui.button("Reveal in Explorer").clicked() {
-            action = Some(PendingAction::RevealInExplorer(full_path.clone()));
-            ui.close();
-        }
-        if ui.button("Copy Path").clicked() {
-            action = Some(PendingAction::CopyPath(full_path));
-            ui.close();
-        }
-    });
-
-    if resp.hovered() {
-        let full = tree.full_path(child_id);
-        resp.on_hover_text(full.to_string_lossy().into_owned());
-    }
-
     action
 }
 
 fn render_largest_files_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
-    let count = session.largest_files.len();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("LARGEST FILES")
-                .size(11.0)
+                .size(10.5)
                 .strong()
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::TEXT_DISABLED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("Top {} files by size", format_count(count as u64)))
-                    .size(11.5)
+                RichText::new(format!("Top {}", session.largest_files.len()))
+                    .size(11.0)
                     .color(theme::TEXT_DISABLED),
             );
         });
     });
-    ui.add_space(6.0);
-
-    render_flat_results_table(
+    ui.add_space(4.0);
+    render_flat_results(
         ui,
         session,
         &session.largest_files,
-        "No files found in this scan.",
-        "largest_files_scroll",
+        "No files found.",
+        "largest_scroll",
     )
 }
 
 fn render_search_view(ui: &mut Ui, session: &ScanSession, query: &str) -> Option<PendingAction> {
     let trimmed = query.trim();
     let count = session.cached_search_results.len();
-
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("SEARCH RESULTS")
-                .size(11.0)
+                .size(10.5)
                 .strong()
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::TEXT_DISABLED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = if trimmed.is_empty() {
-                "Type in the search box (Ctrl+P)".to_owned()
+                "Type to search".to_owned()
             } else if count >= SEARCH_RESULTS_LIMIT {
-                format!("Showing top {SEARCH_RESULTS_LIMIT} matches")
+                format!("Top {SEARCH_RESULTS_LIMIT} matches")
             } else {
-                format!(
-                    "{} {}",
-                    format_count(count as u64),
-                    if count == 1 { "match" } else { "matches" }
-                )
+                format!("{count} {}", if count == 1 { "match" } else { "matches" })
             };
-            ui.label(RichText::new(label).size(11.5).color(theme::TEXT_DISABLED));
+            ui.label(RichText::new(label).size(11.0).color(theme::TEXT_DISABLED));
         });
     });
-    ui.add_space(6.0);
-
+    ui.add_space(4.0);
     if trimmed.is_empty() {
-        Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(theme::hairline_stroke())
-            .corner_radius(theme::CONTROL_CORNER_RADIUS)
-            .inner_margin(Margin::same(28))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Type a file name, folder name, or extension (e.g. .iso, .exe) to search.",
-                        )
-                        .size(13.0)
-                        .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Type a filename, folder name, or extension (e.g. .iso, .exe).")
+                .size(12.5)
+                .color(theme::TEXT_DISABLED),
+        );
         return None;
     }
-
-    render_flat_results_table(
+    render_flat_results(
         ui,
         session,
         &session.cached_search_results,
-        "No items match your search.",
-        "search_results_scroll",
+        "No matching items.",
+        "search_scroll",
     )
 }
 
-fn render_flat_results_table(
+fn render_flat_results(
     ui: &mut Ui,
     session: &ScanSession,
     ids: &[NodeId],
-    empty_message: &str,
-    scroll_salt: &str,
+    empty_msg: &str,
+    salt: &str,
 ) -> Option<PendingAction> {
     let mut action = None;
     let tree = &session.tree;
     let root_total = tree.root().map_or(0, |r| r.total_size);
 
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::CONTROL_CORNER_RADIUS)
-        .inner_margin(Margin::ZERO)
+    let (hrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let hp = ui.painter();
+    hp.text(
+        pos2(hrect.left() + 34.0, hrect.center().y),
+        Align2::LEFT_CENTER,
+        "NAME / LOCATION",
+        FontId::proportional(10.5),
+        theme::TEXT_DISABLED,
+    );
+    hp.text(
+        pos2(hrect.right() - 108.0, hrect.center().y),
+        Align2::RIGHT_CENTER,
+        "SHARE",
+        FontId::proportional(10.5),
+        theme::TEXT_DISABLED,
+    );
+    hp.text(
+        pos2(hrect.right() - 10.0, hrect.center().y),
+        Align2::RIGHT_CENTER,
+        "SIZE",
+        FontId::proportional(10.5),
+        theme::TEXT_DISABLED,
+    );
+    hp.line_segment(
+        [hrect.left_bottom(), hrect.right_bottom()],
+        theme::hairline_stroke(),
+    );
+
+    if ids.is_empty() {
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new(empty_msg)
+                .size(12.5)
+                .color(theme::TEXT_DISABLED),
+        );
+        return None;
+    }
+
+    let max_h = ui.available_height().max(120.0);
+    ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(max_h)
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            for &id in ids {
+                let Some(node) = tree.node(id) else {
+                    continue;
+                };
+                let share = if root_total > 0 {
+                    (node.total_size as f64 / root_total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let selected = session.selected_node == Some(id);
+                let (rrect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let p = ui.painter();
 
-            let header_size = Vec2::new(ui.available_width(), 30.0);
-            let (hrect, _) = ui.allocate_exact_size(header_size, Sense::hover());
-            let hp = ui.painter();
-            let size_right = hrect.right() - 16.0;
-            let share_right = size_right - 104.0;
-
-            hp.text(
-                egui::pos2(hrect.left() + 58.0, hrect.center().y),
-                Align2::LEFT_CENTER,
-                "NAME / LOCATION",
-                FontId::proportional(10.5),
-                theme::TEXT_SECONDARY,
-            );
-            hp.text(
-                egui::pos2(share_right, hrect.center().y),
-                Align2::RIGHT_CENTER,
-                "SHARE",
-                FontId::proportional(10.5),
-                theme::TEXT_SECONDARY,
-            );
-            hp.text(
-                egui::pos2(size_right, hrect.center().y),
-                Align2::RIGHT_CENTER,
-                "SIZE",
-                FontId::proportional(10.5),
-                theme::TEXT_SECONDARY,
-            );
-            hp.line_segment(
-                [hrect.left_bottom(), hrect.right_bottom()],
-                theme::hairline_stroke(),
-            );
-
-            if ids.is_empty() {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(empty_message)
-                            .size(13.0)
-                            .color(theme::TEXT_DISABLED),
+                if selected {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_SELECTED);
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(rrect.left(), rrect.top() + 7.0),
+                            pos2(rrect.left() + 2.0, rrect.bottom() - 7.0),
+                        ),
+                        theme::BAR_CORNER_RADIUS,
+                        theme::ACCENT,
                     );
-                });
-                ui.add_space(28.0);
-                return;
-            }
+                } else if resp.hovered() {
+                    p.rect_filled(rrect, theme::CONTROL_CORNER_RADIUS, theme::BG_HOVER);
+                }
 
-            let max_height = ui.available_height().max(120.0);
-            ScrollArea::vertical()
-                .id_salt(scroll_salt)
-                .max_height(max_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let total_rows = ids.len();
-                    for (idx, &node_id) in ids.iter().enumerate() {
-                        let Some(node) = tree.node(node_id) else {
-                            continue;
-                        };
-                        let share = if root_total > 0 {
-                            (node.total_size as f64 / root_total as f64).clamp(0.0, 1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        let selected = session.selected_node == Some(node_id);
+                let ic = pos2(rrect.left() + 16.0, rrect.top() + 15.0);
+                if node.is_dir {
+                    icons::draw_folder(p, ic, 12.5, theme::ACCENT_SOFT);
+                } else {
+                    icons::draw_file(p, ic, 12.5, theme::TEXT_SECONDARY);
+                }
 
-                        let row_size = Vec2::new(ui.available_width(), 46.0);
-                        let (rrect, resp) = ui.allocate_exact_size(row_size, Sense::click());
-                        let painter = ui.painter();
+                let size_right = rrect.right() - 10.0;
+                let share_right = size_right - 98.0;
+                let bar_right = share_right - 46.0;
+                let bar_left = bar_right - 64.0;
+                let name_x = rrect.left() + 34.0;
+                let max_chars = ((bar_left - name_x - 16.0) / 6.8).max(16.0) as usize;
 
-                        let size_right = rrect.right() - 16.0;
-                        let share_right = size_right - 104.0;
-                        let bar_right = share_right - 50.0;
-                        let bar_left = bar_right - 72.0;
-                        let tag_x = rrect.left() + 16.0;
-                        let name_x = tag_x + 42.0;
+                p.text(
+                    pos2(name_x, rrect.top() + 14.0),
+                    Align2::LEFT_CENTER,
+                    truncate_end(&node.name, max_chars),
+                    FontId::proportional(12.5),
+                    theme::TEXT_PRIMARY,
+                );
+                let parent_path = node
+                    .parent
+                    .map(|pid| tree.full_path(pid).to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                p.text(
+                    pos2(name_x, rrect.top() + 29.0),
+                    Align2::LEFT_CENTER,
+                    truncate_middle(
+                        &parent_path,
+                        ((bar_left - name_x - 16.0) / 6.2).max(20.0) as usize,
+                    ),
+                    FontId::monospace(10.5),
+                    theme::TEXT_DISABLED,
+                );
+                draw_capacity_bar(
+                    p,
+                    Rect::from_min_max(
+                        pos2(bar_left, rrect.center().y - 1.0),
+                        pos2(bar_right, rrect.center().y + 1.0),
+                    ),
+                    share,
+                );
+                p.text(
+                    pos2(share_right, rrect.center().y),
+                    Align2::RIGHT_CENTER,
+                    format!("{:.1}%", share * 100.0),
+                    FontId::monospace(11.5),
+                    theme::TEXT_SECONDARY,
+                );
+                p.text(
+                    pos2(size_right, rrect.center().y),
+                    Align2::RIGHT_CENTER,
+                    format_bytes(node.total_size),
+                    FontId::monospace(12.0),
+                    theme::TEXT_PRIMARY,
+                );
 
-                        if selected || resp.hovered() {
-                            painter.rect_filled(
-                                rrect,
-                                egui::CornerRadius::ZERO,
-                                theme::BG_ELEVATED,
-                            );
-                        }
-                        if selected {
-                            let bar = egui::Rect::from_min_max(
-                                rrect.left_top() + Vec2::new(0.0, 8.0),
-                                egui::pos2(rrect.left() + 2.5, rrect.bottom() - 8.0),
-                            );
-                            painter.rect_filled(bar, theme::BAR_CORNER_RADIUS, theme::ACCENT);
-                        }
+                if resp.double_clicked() {
+                    action = Some(if node.is_dir {
+                        PendingAction::NavigateDir(id)
+                    } else {
+                        PendingAction::ShowInExplorer(id)
+                    });
+                } else if resp.clicked() {
+                    action = Some(PendingAction::SelectNode(id));
+                }
 
-                        let tag = if node.is_dir { "DIR" } else { "FILE" };
-                        let tag_color = if node.is_dir {
-                            theme::ACCENT
-                        } else {
-                            theme::TEXT_DISABLED
-                        };
-                        painter.text(
-                            egui::pos2(tag_x, rrect.top() + 16.0),
-                            Align2::LEFT_CENTER,
-                            tag,
-                            FontId::monospace(10.0),
-                            tag_color,
-                        );
-
-                        let max_name_chars = ((bar_left - name_x - 20.0) / 7.2).max(16.0) as usize;
-                        painter.text(
-                            egui::pos2(name_x, rrect.top() + 15.0),
-                            Align2::LEFT_CENTER,
-                            truncate_end(&node.name, max_name_chars),
-                            FontId::proportional(13.0),
-                            theme::TEXT_PRIMARY,
-                        );
-
-                        let parent_label = node
-                            .parent
-                            .map(|p| tree.full_path(p).to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let max_path_chars = ((bar_left - name_x - 20.0) / 6.6).max(20.0) as usize;
-                        painter.text(
-                            egui::pos2(name_x, rrect.top() + 32.0),
-                            Align2::LEFT_CENTER,
-                            truncate_middle(&parent_label, max_path_chars),
-                            FontId::monospace(10.5),
-                            theme::TEXT_DISABLED,
-                        );
-
-                        let bar_rect = egui::Rect::from_min_max(
-                            egui::pos2(bar_left, rrect.center().y - 1.5),
-                            egui::pos2(bar_right, rrect.center().y + 1.5),
-                        );
-                        draw_capacity_bar(painter, bar_rect, share);
-
-                        painter.text(
-                            egui::pos2(share_right, rrect.center().y),
-                            Align2::RIGHT_CENTER,
-                            format!("{:.1}%", share * 100.0),
-                            FontId::monospace(11.5),
-                            theme::TEXT_SECONDARY,
-                        );
-                        painter.text(
-                            egui::pos2(size_right, rrect.center().y),
-                            Align2::RIGHT_CENTER,
-                            format_bytes(node.total_size),
-                            FontId::monospace(12.0),
-                            theme::TEXT_PRIMARY,
-                        );
-
-                        if idx + 1 < total_rows {
-                            painter.line_segment(
-                                [rrect.left_bottom(), rrect.right_bottom()],
-                                theme::hairline_stroke(),
-                            );
-                        }
-
-                        if resp.double_clicked() {
-                            if node.is_dir {
-                                action = Some(PendingAction::NavigateDir(node_id));
-                            } else {
-                                action = Some(PendingAction::ShowInExplorer(node_id));
-                            }
-                        } else if resp.clicked() {
-                            action = Some(PendingAction::SelectNode(node_id));
-                        }
-
-                        resp.context_menu(|ui| {
-                            let full_path = tree.full_path(node_id);
-                            if node.is_dir && ui.button("Open Folder").clicked() {
-                                action = Some(PendingAction::OpenFolder(full_path.clone()));
-                                ui.close();
-                            }
-                            if !node.is_dir && ui.button("Show in Explorer View").clicked() {
-                                action = Some(PendingAction::ShowInExplorer(node_id));
-                                ui.close();
-                            }
-                            if ui.button("Reveal in Explorer").clicked() {
-                                action = Some(PendingAction::RevealInExplorer(full_path.clone()));
-                                ui.close();
-                            }
-                            if ui.button("Copy Path").clicked() {
-                                action = Some(PendingAction::CopyPath(full_path));
-                                ui.close();
-                            }
-                        });
-
-                        if resp.hovered() {
-                            let full = tree.full_path(node_id);
-                            resp.on_hover_text(full.to_string_lossy().into_owned());
-                        }
+                resp.context_menu(|ui| {
+                    let full_path = tree.full_path(id);
+                    if node.is_dir && ui.button("Open Folder").clicked() {
+                        action = Some(PendingAction::OpenFolder(full_path.clone()));
+                        ui.close();
+                    }
+                    if !node.is_dir && ui.button("Show in Explorer View").clicked() {
+                        action = Some(PendingAction::ShowInExplorer(id));
+                        ui.close();
+                    }
+                    if ui.button("Reveal in Explorer").clicked() {
+                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        action = Some(PendingAction::CopyPath(full_path));
+                        ui.close();
                     }
                 });
+            }
         });
 
     action
 }
 
 struct TableCols {
-    tag_x: f32,
+    icon_x: f32,
     name_x: f32,
     items_right: f32,
     bar_left: f32,
@@ -2197,16 +2423,16 @@ struct TableCols {
 }
 
 impl TableCols {
-    fn from_rect(rect: egui::Rect) -> Self {
-        let size_right = rect.right() - 16.0;
-        let share_right = size_right - 104.0;
-        let bar_right = share_right - 50.0;
-        let bar_left = bar_right - 72.0;
-        let items_right = bar_left - 24.0;
-        let tag_x = rect.left() + 16.0;
-        let name_x = tag_x + 42.0;
+    fn from_rect(rect: Rect) -> Self {
+        let size_right = rect.right() - 10.0;
+        let share_right = size_right - 98.0;
+        let bar_right = share_right - 46.0;
+        let bar_left = bar_right - 64.0;
+        let items_right = bar_left - 22.0;
+        let icon_x = rect.left() + 16.0;
+        let name_x = rect.left() + 34.0;
         Self {
-            tag_x,
+            icon_x,
             name_x,
             items_right,
             bar_left,
@@ -2217,41 +2443,16 @@ impl TableCols {
     }
 }
 
-fn render_metric(ui: &mut Ui, label: &str, value: &str) {
-    ui.label(
-        RichText::new(label)
-            .size(10.5)
-            .strong()
-            .color(theme::TEXT_SECONDARY),
-    );
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(value)
-            .font(FontId::monospace(14.0))
-            .color(theme::TEXT_PRIMARY),
-    );
-}
-
-fn draw_horizontal_divider(ui: &mut Ui) {
-    let y = ui.cursor().top();
-    let range = ui.available_rect_before_wrap();
-    ui.painter().line_segment(
-        [egui::pos2(range.left(), y), egui::pos2(range.right(), y)],
-        theme::hairline_stroke(),
-    );
-}
-
-fn draw_capacity_bar(painter: &egui::Painter, rect: egui::Rect, ratio: f32) {
-    painter.rect_filled(rect, theme::BAR_CORNER_RADIUS, theme::BORDER_HAIRLINE);
-
+fn draw_capacity_bar(painter: &egui::Painter, rect: Rect, ratio: f32) {
+    painter.rect_filled(rect, theme::BAR_CORNER_RADIUS, theme::BAR_TRACK);
     let clamped = ratio.clamp(0.0, 1.0);
     if clamped > 0.0 {
-        let fill_width = (rect.width() * clamped).max(2.0).min(rect.width());
-        let fill_rect = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(rect.left() + fill_width, rect.bottom()),
+        let fill_w = (rect.width() * clamped).max(2.0).min(rect.width());
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.left() + fill_w, rect.bottom())),
+            theme::BAR_CORNER_RADIUS,
+            theme::ACCENT,
         );
-        painter.rect_filled(fill_rect, theme::BAR_CORNER_RADIUS, theme::ACCENT);
     }
 }
 
@@ -2263,9 +2464,7 @@ fn format_duration(duration: Duration) -> String {
         format!("{secs:.2}s")
     } else {
         let total = duration.as_secs();
-        let mins = total / 60;
-        let rem = total % 60;
-        format!("{mins}m {rem:02}s")
+        format!("{}m {:02}s", total / 60, total % 60)
     }
 }
 

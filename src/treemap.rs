@@ -221,7 +221,11 @@ pub fn render_treemap(
     let hovered_idx = hover_pos.and_then(|pos| hit_test(tiles, pos));
 
     let painter = ui.painter_at(bounds);
-    painter.rect_filled(bounds, CornerRadius::same(TILE_RADIUS), theme::BG_CANVAS);
+    painter.rect_filled(
+        bounds,
+        CornerRadius::same(TILE_RADIUS),
+        Color32::TRANSPARENT,
+    );
 
     let radius = CornerRadius::same(TILE_RADIUS);
 
