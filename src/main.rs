@@ -4,6 +4,7 @@ mod app;
 mod drives;
 mod model;
 mod scanner;
+mod shell;
 mod theme;
 
 use egui::ViewportBuilder;

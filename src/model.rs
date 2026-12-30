@@ -198,6 +198,134 @@ impl ScanTree {
         path
     }
 
+    /// Returns the chain of ancestor node IDs from `root_id` down to `id` inclusive,
+    /// suitable for clickable breadcrumbs.
+    pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        if (id as usize) >= self.nodes.len() {
+            return Vec::new();
+        }
+
+        let mut chain = Vec::new();
+        let mut cursor = Some(id);
+        let mut guard = self.nodes.len();
+
+        while let Some(current) = cursor {
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+
+            let Some(node) = self.nodes.get(current as usize) else {
+                break;
+            };
+            chain.push(current);
+            if current == self.root_id {
+                break;
+            }
+            cursor = node.parent;
+        }
+
+        chain.reverse();
+        chain
+    }
+
+    /// Returns up to `limit` largest file nodes (`!is_dir`), sorted descending by `own_size`.
+    /// Uses partial selection for O(N) top-K extraction on large scans.
+    pub fn largest_files(&self, limit: usize) -> Vec<NodeId> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let mut files: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| {
+                if node.is_dir {
+                    None
+                } else {
+                    u32::try_from(idx).ok()
+                }
+            })
+            .collect();
+
+        let cmp = |a: &NodeId, b: &NodeId| {
+            let (Some(na), Some(nb)) = (self.nodes.get(*a as usize), self.nodes.get(*b as usize))
+            else {
+                return Ordering::Equal;
+            };
+            nb.own_size.cmp(&na.own_size).then_with(|| {
+                na.name
+                    .to_ascii_lowercase()
+                    .cmp(&nb.name.to_ascii_lowercase())
+            })
+        };
+
+        if files.len() > limit {
+            files.select_nth_unstable_by(limit, cmp);
+            files.truncate(limit);
+        }
+        files.sort_by(cmp);
+        files
+    }
+
+    /// Case-insensitive substring search across node names (and full paths when `query`
+    /// contains path separators), returning up to `limit` matches sorted descending by `total_size`.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<NodeId> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let needle = trimmed.to_ascii_lowercase();
+        let match_full_path = needle.contains('\\') || needle.contains('/');
+
+        let mut matches: Vec<NodeId> = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let Ok(id) = u32::try_from(idx) else {
+                break;
+            };
+            if id == self.root_id {
+                continue;
+            }
+
+            let matched = if match_full_path {
+                self.full_path(id)
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            } else {
+                node.name.to_ascii_lowercase().contains(&needle)
+            };
+
+            if matched {
+                matches.push(id);
+            }
+        }
+
+        let cmp = |a: &NodeId, b: &NodeId| {
+            let (Some(na), Some(nb)) = (self.nodes.get(*a as usize), self.nodes.get(*b as usize))
+            else {
+                return Ordering::Equal;
+            };
+            nb.total_size
+                .cmp(&na.total_size)
+                .then_with(|| nb.is_dir.cmp(&na.is_dir))
+                .then_with(|| {
+                    na.name
+                        .to_ascii_lowercase()
+                        .cmp(&nb.name.to_ascii_lowercase())
+                })
+        };
+
+        if matches.len() > limit {
+            matches.select_nth_unstable_by(limit, cmp);
+            matches.truncate(limit);
+        }
+        matches.sort_by(cmp);
+        matches
+    }
+
     pub fn root(&self) -> Option<&Node> {
         self.node(self.root_id)
     }
@@ -334,5 +462,76 @@ mod tests {
         assert_eq!(root.total_size, 42);
         assert_eq!(root.file_count, 1);
         assert_eq!(root.dir_count, DEPTH as u64);
+    }
+
+    #[test]
+    fn ancestors_returns_root_to_node_chain() {
+        let mut tree = ScanTree::new(PathBuf::from(r"D:\"));
+        let games = tree
+            .add_child(tree.root_id, Node::new_dir("Games".into(), None))
+            .expect("games");
+        let sub = tree
+            .add_child(games, Node::new_dir("Indie".into(), None))
+            .expect("sub");
+        let exe = tree
+            .add_child(sub, Node::new_file("play.exe".into(), None, 1024))
+            .expect("exe");
+
+        assert_eq!(tree.ancestors(tree.root_id), vec![tree.root_id]);
+        assert_eq!(tree.ancestors(games), vec![tree.root_id, games]);
+        assert_eq!(tree.ancestors(exe), vec![tree.root_id, games, sub, exe]);
+        assert!(tree.ancestors(999).is_empty());
+    }
+
+    #[test]
+    fn largest_files_excludes_dirs_and_respects_limit() {
+        let mut tree = ScanTree::new(PathBuf::from(r"D:\"));
+        let dir = tree
+            .add_child(tree.root_id, Node::new_dir("BigDir".into(), None))
+            .expect("dir");
+        let f1 = tree
+            .add_child(dir, Node::new_file("movie.mp4".into(), None, 9000))
+            .expect("f1");
+        let f2 = tree
+            .add_child(tree.root_id, Node::new_file("iso.iso".into(), None, 4000))
+            .expect("f2");
+        let _f3 = tree
+            .add_child(dir, Node::new_file("notes.txt".into(), None, 50))
+            .expect("f3");
+        tree.compute_totals();
+
+        assert!(tree.largest_files(0).is_empty());
+        assert_eq!(tree.largest_files(2), vec![f1, f2]);
+        assert_eq!(tree.largest_files(10).len(), 3);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_supports_extensions_and_caps_results() {
+        let mut tree = ScanTree::new(PathBuf::from(r"D:\"));
+        let media = tree
+            .add_child(tree.root_id, Node::new_dir("Media".into(), None))
+            .expect("media");
+        let iso = tree
+            .add_child(media, Node::new_file("Ubuntu.ISO".into(), None, 5000))
+            .expect("iso");
+        let mp4_big = tree
+            .add_child(media, Node::new_file("Trip.mp4".into(), None, 3000))
+            .expect("mp4_big");
+        let mp4_small = tree
+            .add_child(tree.root_id, Node::new_file("Clip.MP4".into(), None, 1000))
+            .expect("mp4_small");
+        tree.add_child(tree.root_id, Node::new_file("readme.md".into(), None, 100));
+        tree.compute_totals();
+
+        assert!(tree.search("", 50).is_empty());
+        assert!(tree.search("   ", 50).is_empty());
+        assert_eq!(tree.search(".iso", 50), vec![iso]);
+        assert_eq!(tree.search(".MP4", 50), vec![mp4_big, mp4_small]);
+        assert_eq!(tree.search(".mp4", 1), vec![mp4_big]);
+        assert_eq!(
+            tree.search(r"Media\trip", 50),
+            vec![mp4_big],
+            "path separator triggers full-path match"
+        );
     }
 }
