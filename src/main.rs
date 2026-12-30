@@ -2,6 +2,8 @@
 
 mod app;
 mod drives;
+mod model;
+mod scanner;
 mod theme;
 
 use egui::ViewportBuilder;
