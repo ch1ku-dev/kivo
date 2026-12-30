@@ -15,6 +15,7 @@ use crate::{
     model::{NodeId, ScanTree},
     scanner::{self, ScanEvent, ScanHandle},
     shell, theme,
+    treemap::{self, TreemapCache},
 };
 
 const SCAN_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
@@ -25,6 +26,7 @@ const SEARCH_RESULTS_LIMIT: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Explorer,
+    Treemap,
     LargestFiles,
     Search,
 }
@@ -72,28 +74,34 @@ struct ActiveScan {
 
 struct ScanSession {
     tree: ScanTree,
+    scan_generation: u64,
     largest_files: Vec<NodeId>,
     current_dir: NodeId,
     sort_col: SortColumn,
     sort_dir: SortDirection,
     cached_children: Vec<NodeId>,
     selected_node: Option<NodeId>,
+    treemap_cache: TreemapCache,
+    treemap_context_node: Option<NodeId>,
     cached_search_query: String,
     cached_search_results: Vec<NodeId>,
 }
 
 impl ScanSession {
-    fn new(tree: ScanTree) -> Self {
+    fn new(tree: ScanTree, scan_generation: u64) -> Self {
         let root_id = tree.root_id;
         let largest_files = tree.largest_files(LARGEST_FILES_LIMIT);
         let mut session = Self {
             tree,
+            scan_generation,
             largest_files,
             current_dir: root_id,
             sort_col: SortColumn::Size,
             sort_dir: SortDirection::Desc,
             cached_children: Vec::new(),
             selected_node: None,
+            treemap_cache: TreemapCache::default(),
+            treemap_context_node: None,
             cached_search_query: String::new(),
             cached_search_results: Vec::new(),
         };
@@ -224,6 +232,7 @@ pub struct KivoApp {
     drives: Vec<DriveInfo>,
     selected_drive: Option<String>,
     scan_state: ScanState,
+    scan_generation: u64,
     active_view: ActiveView,
     search_query: String,
     search_focus_requested: bool,
@@ -238,6 +247,7 @@ impl KivoApp {
             drives: Vec::new(),
             selected_drive: None,
             scan_state: ScanState::Idle,
+            scan_generation: 0,
             active_view: ActiveView::Explorer,
             search_query: String::new(),
             search_focus_requested: false,
@@ -321,7 +331,11 @@ impl KivoApp {
                         active.current_path = current_path;
                     }
                     Ok(ScanEvent::Finished(tree)) => {
-                        transition = Some(ScanState::Finished(ScanSession::new(tree)));
+                        self.scan_generation = self.scan_generation.wrapping_add(1);
+                        transition = Some(ScanState::Finished(ScanSession::new(
+                            tree,
+                            self.scan_generation,
+                        )));
                         self.active_view = ActiveView::Explorer;
                         self.search_query.clear();
                         break;
@@ -411,7 +425,7 @@ impl KivoApp {
             return;
         }
 
-        if self.active_view == ActiveView::Explorer {
+        if matches!(self.active_view, ActiveView::Explorer | ActiveView::Treemap) {
             let pressed_back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
             if pressed_back {
                 self.apply_action(ctx, PendingAction::NavigateUp);
@@ -438,7 +452,9 @@ impl KivoApp {
             PendingAction::NavigateDir(dir_id) => {
                 if let ScanState::Finished(session) = &mut self.scan_state {
                     session.navigate_to(dir_id);
-                    self.active_view = ActiveView::Explorer;
+                    if self.active_view != ActiveView::Treemap {
+                        self.active_view = ActiveView::Explorer;
+                    }
                 }
             }
             PendingAction::NavigateUp => {
@@ -729,7 +745,7 @@ impl KivoApp {
                         let hint = if self.has_scan() {
                             "Ctrl+P Search · Backspace Up · Ctrl+Shift+E Reveal"
                         } else {
-                            "Phase 3 · Explorer"
+                            "Phase 4 · Treemap"
                         };
                         ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_DISABLED));
                     });
@@ -800,16 +816,10 @@ impl KivoApp {
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Treemap arrives in Phase 4.")
-                            .size(11.0)
-                            .color(theme::TEXT_DISABLED),
-                    );
-                    ui.add_space(8.0);
-
                     let views = [
                         (ActiveView::Search, "Search", "Ctrl+P"),
                         (ActiveView::LargestFiles, "Largest Files", "Top 200"),
+                        (ActiveView::Treemap, "Treemap", ""),
                         (ActiveView::Explorer, "Explorer", ""),
                     ];
                     for (view, label, badge) in views {
@@ -885,6 +895,9 @@ impl KivoApp {
                     match self.active_view {
                         ActiveView::Explorer => {
                             action = render_explorer_view(ui, session);
+                        }
+                        ActiveView::Treemap => {
+                            action = render_treemap_view(ui, session);
                         }
                         ActiveView::LargestFiles => {
                             action = render_largest_files_view(ui, session);
@@ -1325,14 +1338,11 @@ fn render_summary_header(ui: &mut Ui, tree: &ScanTree) {
         });
 }
 
-fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
-    let mut action: Option<PendingAction> = None;
+fn render_breadcrumb_bar(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
+    let mut action = None;
     let tree = &session.tree;
-    let current_node = tree.node(session.current_dir);
-    let parent_total = current_node.map_or(0, |n| n.total_size);
     let at_root = session.current_dir == tree.root_id;
 
-    // Breadcrumb bar
     ui.horizontal(|ui| {
         let up_btn = egui::Button::new(RichText::new("↑ Up").size(11.5).color(if at_root {
             theme::TEXT_DISABLED
@@ -1388,6 +1398,206 @@ fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAct
                 });
             });
     });
+
+    action
+}
+
+fn render_treemap_view(ui: &mut Ui, session: &mut ScanSession) -> Option<PendingAction> {
+    let mut action = render_breadcrumb_bar(ui, session);
+    ui.add_space(8.0);
+
+    let current_total = session
+        .tree
+        .node(session.current_dir)
+        .map_or(0, |n| n.total_size);
+
+    let footer_height = 28.0;
+    let map_height = (ui.available_height() - footer_height - 8.0).max(160.0);
+    let map_width = ui.available_width().max(160.0);
+    let (map_rect, _) = ui.allocate_exact_size(Vec2::new(map_width, map_height), Sense::hover());
+
+    // Subtle matte hairline border around treemap container
+    let outer_rect = map_rect;
+    let inner_rect = map_rect.shrink(4.0);
+
+    let tiles = session.treemap_cache.ensure_layout(
+        &session.tree,
+        session.scan_generation,
+        session.current_dir,
+        inner_rect,
+    );
+
+    ui.painter().rect(
+        outer_rect,
+        theme::CONTROL_CORNER_RADIUS,
+        theme::BG_CANVAS,
+        theme::hairline_stroke(),
+        egui::StrokeKind::Inside,
+    );
+
+    if tiles.is_empty() {
+        ui.painter().text(
+            inner_rect.center(),
+            Align2::CENTER_CENTER,
+            "No non-empty items in this folder.",
+            FontId::proportional(13.0),
+            theme::TEXT_DISABLED,
+        );
+    } else {
+        let interaction = treemap::render_treemap(ui, inner_rect, tiles, session.selected_node);
+
+        if interaction.response.secondary_clicked() {
+            if let Some(idx) = interaction.hovered {
+                if let Some(tile) = tiles.get(idx) {
+                    session.treemap_context_node = tile.node_id;
+                    if let Some(id) = tile.node_id {
+                        session.selected_node = Some(id);
+                    }
+                }
+            } else {
+                session.treemap_context_node = None;
+            }
+        }
+
+        if let Some(idx) = interaction.double_clicked {
+            if let Some(tile) = tiles.get(idx) {
+                if tile.is_dir {
+                    if let Some(dir_id) = tile.node_id {
+                        action = Some(PendingAction::NavigateDir(dir_id));
+                    }
+                }
+            }
+        } else if let Some(idx) = interaction.clicked {
+            if let Some(tile) = tiles.get(idx) {
+                if let Some(id) = tile.node_id {
+                    action = Some(PendingAction::SelectNode(id));
+                }
+            }
+        }
+
+        if let Some(idx) = interaction.hovered {
+            if let Some(tile) = tiles.get(idx) {
+                let pct = if current_total > 0 {
+                    (tile.size as f64 / current_total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let tip = if tile.is_other {
+                    format!(
+                        "{}\nSize: {}\nShare: {:.1}%",
+                        tile.label,
+                        format_bytes(tile.size),
+                        pct
+                    )
+                } else if tile.is_dir {
+                    format!(
+                        "{}\nSize: {}\nShare: {:.1}%\nFiles: {}\n\nDouble-click to zoom · Right-click for actions",
+                        tile.label,
+                        format_bytes(tile.size),
+                        pct,
+                        format_count(tile.file_count)
+                    )
+                } else {
+                    format!(
+                        "{}\nSize: {}\nShare: {:.1}%\n\nRight-click for actions",
+                        tile.label,
+                        format_bytes(tile.size),
+                        pct
+                    )
+                };
+                interaction.response.clone().on_hover_text(tip);
+            }
+        }
+
+        if let Some(ctx_id) = session.treemap_context_node {
+            if let Some(node) = session.tree.node(ctx_id) {
+                let is_dir = node.is_dir;
+                let full_path = session.tree.full_path(ctx_id);
+                interaction.response.context_menu(|ui| {
+                    if is_dir && ui.button("Open Folder").clicked() {
+                        action = Some(PendingAction::OpenFolder(full_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Show in Explorer View").clicked() {
+                        action = Some(PendingAction::ShowInExplorer(ctx_id));
+                        ui.close();
+                    }
+                    if ui.button("Reveal in Explorer").clicked() {
+                        action = Some(PendingAction::RevealInExplorer(full_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        action = Some(PendingAction::CopyPath(full_path));
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+
+    // Compact footer showing selected item summary
+    ui.add_space(6.0);
+    Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(theme::hairline_stroke())
+        .corner_radius(theme::CONTROL_CORNER_RADIUS)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(sel_id) = session.selected_node {
+                    if let Some(node) = session.tree.node(sel_id) {
+                        let share = if current_total > 0 {
+                            (node.total_size as f64 / current_total as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        ui.label(
+                            RichText::new(if node.is_dir { "DIR" } else { "FILE" })
+                                .font(FontId::monospace(10.0))
+                                .color(if node.is_dir {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT_DISABLED
+                                }),
+                        );
+                        ui.label(
+                            RichText::new(truncate_end(&node.name, 56))
+                                .size(12.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {:.1}% of folder",
+                                    format_bytes(node.total_size),
+                                    share
+                                ))
+                                .font(FontId::monospace(11.5))
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                        return;
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Double-click a folder to zoom in · Right-click any tile for actions",
+                    )
+                    .size(11.5)
+                    .color(theme::TEXT_DISABLED),
+                );
+            });
+        });
+
+    action
+}
+
+fn render_explorer_view(ui: &mut Ui, session: &ScanSession) -> Option<PendingAction> {
+    let mut action: Option<PendingAction> = render_breadcrumb_bar(ui, session);
+    let tree = &session.tree;
+    let current_node = tree.node(session.current_dir);
+    let parent_total = current_node.map_or(0, |n| n.total_size);
 
     ui.add_space(8.0);
 

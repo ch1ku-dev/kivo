@@ -6,6 +6,7 @@ mod model;
 mod scanner;
 mod shell;
 mod theme;
+mod treemap;
 
 use egui::ViewportBuilder;
 
